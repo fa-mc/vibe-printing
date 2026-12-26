@@ -1,5 +1,7 @@
 # vibe-printing
 
+**English** | [简体中文](README.zh-CN.md)
+
 **Open-source, agent-first 3D printing platform:** filament profile & spool management, headless OrcaSlicer slicing with pre-flight geometry analysis, adaptive camera print monitoring, and sensor-extensible auto-calibration — built with Bambu Lab (P1S / X1 / A1) as the primary reference printer and designed to scale to other printers and DIY sensors.
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full system architecture, pluggable **Printer Driver / Sensor HAL** design (starting with camera-only Vision Auto-Flow & Pressure Advance), and phased roadmap.
@@ -21,7 +23,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full system architect
 
 ## Personal Data & Opt-In GitHub Gist Sync
 
-Keep this repository free of personal printer setups, tuned filament profiles, spool inventories, and print notes. Point `VIBE_PRINTING_PRESETS_DIR` (or `VIBE_PRINTING_WORKSPACE`) at your own personal data directory, and—if you want portable versioned backup across machines—**opt in to syncing your personal profiles, spool inventory, and notes with a private GitHub Gist** (never syncing `.env`, printer serials/access codes, or `.runtime/` binaries). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#1-personal-data-decoupling--opt-in-github-gist-sync) for the planned Gist sync workflow and flat-file manifest layout.
+Keep this repository free of personal printer setups, tuned filament profiles, spool inventories, and print notes. Point `VIBE_PRINTING_DATA_DIR` (or `VIBE_PRINTING_PRESETS_DIR` / `VIBE_PRINTING_WORKSPACE`) at your own personal data directory, and—if you want portable versioned backup across machines—**opt in to syncing your personal profiles, spool inventory, and notes with a private GitHub Gist** (never syncing `.env`, printer serials/access codes, or `.runtime/` binaries). See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#1-personal-data-decoupling--opt-in-github-gist-sync) for the planned Gist sync workflow and flat-file manifest layout.
 
 ## Quickstart
 
@@ -52,10 +54,10 @@ vibe-printing analyze model.stl --filament "My PETG - Tuned" --process "0.20mm S
 vibe-printing slice model.stl --filament "My PETG - Tuned" --algo geometry_auto --algo scarf_seam --algo z_anti_aliasing --algo bricklayers --bambu-connect
 
 # Track filament spools, sync with AMS, and check pre-print sufficiency
-vibe-printing spools add "PolyLite PETG - Blue #1" --brand Polymaker --material PETG --preset "My PETG - Tuned" --initial-g 1000 --empty-g 140 --ams-slot 1
+vibe-printing spools add --name "PolyLite PETG - Blue #1" --brand Polymaker --material PETG --color Blue --preset "My PETG - Tuned" --initial-weight 1000 --empty-weight 140 --ams-slot 1
 vibe-printing spools sync-ams
-vibe-printing spools dry polylite-petg-blue-01 --temp 65 --hours 6
-vibe-printing spools check out/model.gcode.3mf --slot 1
+vibe-printing spools dry polymaker-petg-blue-01 --temp 65 --hours 6
+vibe-printing spools check .runtime/out/<job>/model.gcode.3mf --ams-slot 1
 
 # Open a sliced .gcode.3mf (or model + presets) in OrcaSlicer GUI for seam/support painting
 vibe-printing open model.3mf --filament "My PETG - Tuned" --algo scarf_seam
