@@ -1,0 +1,37 @@
+[build-system]
+requires = ["hatchling>=1.24"]
+build-backend = "hatchling.build"
+
+[project]
+name = "vibe-printing"
+version = "0.1.0"
+description = "Headless, agent-first 3D printing slicer, preset manager, advanced G-code pipeline, and printer bridge."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "mcp>=1.2,<2",
+    "paho-mqtt>=2.0,<3",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+monitor = [
+    "pillow>=10.4",
+    "numpy>=2.1",
+]
+fullcontrol = [
+    "fullcontrol>=1.0",
+]
+
+[project.scripts]
+vibe-printing = "vibe_printing.cli:main"
+vibe-printing-mcp = "vibe_printing.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vibe_printing"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

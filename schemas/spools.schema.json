@@ -1,0 +1,171 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/fa-mc/vibe-printing/schemas/spools.schema.json",
+  "title": "FilamentSpoolInventory",
+  "description": "Local filament spool inventory, AMS slot bindings, hygroscopic exposure health, calibration provenance, and optional Spoolman references.",
+  "type": "object",
+  "required": ["schema_version", "spools"],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "updated_at": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "spools": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/spool"
+      }
+    }
+  },
+  "$defs": {
+    "nozzleCalibration": {
+      "type": "object",
+      "additionalProperties": true,
+      "properties": {
+        "calibrated_at": { "type": ["string", "null"], "format": "date-time" },
+        "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+        "filament_shrink": { "type": ["number", "null"] },
+        "flow_ratio": { "type": ["number", "null"], "minimum": 0 },
+        "max_volumetric_speed": { "type": ["number", "null"], "minimum": 0 },
+        "pressure_advance": { "type": ["number", "null"], "minimum": 0 },
+        "sensor": { "type": ["string", "null"] }
+      }
+    },
+    "dryingEntry": {
+      "type": "object",
+      "required": ["dried_at", "temp_c", "duration_h"],
+      "properties": {
+        "dried_at": { "type": "string", "format": "date-time" },
+        "temp_c": { "type": "number" },
+        "duration_h": { "type": "number", "exclusiveMinimum": 0 },
+        "notes": { "type": "string" }
+      }
+    },
+    "usageEntry": {
+      "type": "object",
+      "required": ["ts", "grams_used", "source", "remaining_after_g"],
+      "properties": {
+        "ts": { "type": "string", "format": "date-time" },
+        "grams_used": { "type": "number" },
+        "source": { "type": "string" },
+        "job_name": { "type": "string" },
+        "job_id": { "type": ["string", "null"] },
+        "remaining_after_g": { "type": "number", "minimum": 0 },
+        "spoolman_synced": { "type": "boolean" },
+        "notes": { "type": "string" }
+      }
+    },
+    "spool": {
+      "type": "object",
+      "required": [
+        "spool_id",
+        "name",
+        "material_type",
+        "material_family",
+        "initial_weight_g",
+        "remaining_g",
+        "status",
+        "location",
+        "moisture",
+        "created_at",
+        "updated_at"
+      ],
+      "properties": {
+        "spool_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9]+(?:-[a-z0-9]+)*$"
+        },
+        "name": { "type": "string", "minLength": 1 },
+        "brand": { "type": "string" },
+        "material_type": { "type": "string", "minLength": 1 },
+        "material_family": { "type": "string", "minLength": 1 },
+        "color_name": { "type": "string" },
+        "color_hex": {
+          "type": ["string", "null"],
+          "pattern": "^#[0-9A-Fa-f]{6}$"
+        },
+        "diameter_mm": { "type": "number", "exclusiveMinimum": 0, "default": 1.75 },
+        "density_g_cm3": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+        "initial_weight_g": { "type": "number", "minimum": 0 },
+        "empty_spool_weight_g": { "type": ["number", "null"], "minimum": 0 },
+        "remaining_g": { "type": "number", "minimum": 0 },
+        "filament_preset": { "type": ["string", "null"] },
+        "rfid_uid": { "type": ["string", "null"] },
+        "lot_number": { "type": ["string", "null"] },
+        "status": {
+          "type": "string",
+          "enum": ["active", "empty", "archived"]
+        },
+        "notes": { "type": "string" },
+        "location": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": {
+              "type": "string",
+              "enum": ["ams", "ams_lite", "external", "drybox", "shelf", "sealed"]
+            },
+            "ams_unit": { "type": ["integer", "null"], "minimum": 1 },
+            "ams_slot": { "type": ["integer", "null"], "minimum": 1, "maximum": 4 },
+            "tray_index": { "type": ["integer", "null"], "minimum": 0 },
+            "printer_id": { "type": ["string", "null"] },
+            "label": { "type": "string" }
+          }
+        },
+        "moisture": {
+          "type": "object",
+          "required": ["storage_env", "accumulated_exposure_ratio"],
+          "properties": {
+            "storage_env": {
+              "type": "string",
+              "enum": ["sealed", "drybox", "ams", "ams_lite", "ambient", "external", "shelf"]
+            },
+            "opened_at": { "type": ["string", "null"], "format": "date-time" },
+            "last_dried_at": { "type": ["string", "null"], "format": "date-time" },
+            "last_dried_temp_c": { "type": ["number", "null"] },
+            "last_dried_hours": { "type": ["number", "null"], "minimum": 0 },
+            "last_state_change_at": { "type": ["string", "null"], "format": "date-time" },
+            "accumulated_exposure_ratio": { "type": "number", "minimum": 0 },
+            "last_observed_ams_index": { "type": ["integer", "null"], "minimum": 1, "maximum": 5 },
+            "last_observed_rh_pct": { "type": ["number", "null"], "minimum": 0, "maximum": 100 },
+            "last_observed_temp_c": { "type": ["number", "null"] },
+            "last_observed_at": { "type": ["string", "null"], "format": "date-time" },
+            "last_observed_source": { "type": ["string", "null"] },
+            "drying_history": {
+              "type": "array",
+              "items": { "$ref": "#/$defs/dryingEntry" }
+            }
+          }
+        },
+        "calibration": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "by_nozzle": {
+              "type": "object",
+              "additionalProperties": true
+            }
+          }
+        },
+        "external_refs": {
+          "type": "object",
+          "additionalProperties": true,
+          "properties": {
+            "spoolman_id": { "type": ["integer", "null"], "minimum": 1 },
+            "spoolman_last_synced_remaining_g": { "type": ["number", "null"], "minimum": 0 }
+          }
+        },
+        "usage_log": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/usageEntry" }
+        },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

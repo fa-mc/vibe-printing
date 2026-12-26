@@ -1,0 +1,79 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/fa-mc/vibe-printing/schemas/print_intent.schema.json",
+  "title": "PrintIntent",
+  "description": "Shared manufacturing and tolerance contract between parametric CAD generators (e.g. vibe-cading) and headless slicer agents.",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0"
+    },
+    "model": {
+      "type": "object",
+      "properties": {
+        "path": { "type": "string" },
+        "part_name": { "type": "string" },
+        "units": { "type": "string", "enum": ["mm", "inch"], "default": "mm" },
+        "orientation_note": { "type": "string" }
+      }
+    },
+    "cad_tolerances": {
+      "type": "object",
+      "description": "Clearances already baked into the CAD geometry so the slicer does not double-compensate.",
+      "properties": {
+        "profile": { "type": "string" },
+        "applied_compensations": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "avoid_slicer_xy_compensation": { "type": "boolean", "default": true }
+      }
+    },
+    "target": {
+      "type": "object",
+      "properties": {
+        "machine": { "type": "string" },
+        "nozzle_mm": { "type": "number" },
+        "plate_type": { "type": "string" }
+      }
+    },
+    "material": {
+      "type": "object",
+      "properties": {
+        "type": { "type": "string" },
+        "filament": { "type": "string" },
+        "max_volumetric_speed": { "type": "number" }
+      }
+    },
+    "process": {
+      "type": "object",
+      "properties": {
+        "preset": { "type": "string" },
+        "layer_height": { "type": "number" },
+        "overrides": { "type": "object" }
+      }
+    },
+    "algorithms": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "name": { "type": "string" },
+          "kind": { "type": "string", "enum": ["native", "post_processor"] },
+          "params": { "type": "object" }
+        },
+        "required": ["name"]
+      }
+    },
+    "layout": {
+      "type": "object",
+      "properties": {
+        "arrange": { "type": "boolean", "default": true },
+        "print_sequence": { "type": "string", "enum": ["by layer", "by object"] },
+        "copies": { "type": "integer", "minimum": 1, "default": 1 }
+      }
+    }
+  },
+  "required": ["schema_version"]
+}

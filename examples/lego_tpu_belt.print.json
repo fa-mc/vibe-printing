@@ -1,0 +1,44 @@
+{
+  "schema_version": "1.0",
+  "model": {
+    "path": "belts.3mf",
+    "part_name": "lego_htd_tpu_belts",
+    "units": "mm",
+    "orientation_note": "Print flat on Textured PEI Plate"
+  },
+  "cad_tolerances": {
+    "profile": "tpu_95a",
+    "applied_compensations": ["tooth_clearance", "pretension_1pct"],
+    "avoid_slicer_xy_compensation": true
+  },
+  "target": {
+    "machine": "Bambu Lab P1S 0.4 nozzle - User",
+    "nozzle_mm": 0.4,
+    "plate_type": "Textured PEI Plate"
+  },
+  "material": {
+    "type": "TPU",
+    "filament": "Overture TPU High Speed @Bambu Lab P1S 0.4 nozzle",
+    "max_volumetric_speed": 3.0
+  },
+  "process": {
+    "preset": "0.20mm Standard @BBL X1C",
+    "layer_height": 0.2,
+    "overrides": {
+      "wall_generator": "arachne",
+      "wall_loops": 5,
+      "outer_wall_line_width": 0.45,
+      "inner_wall_line_width": 0.45,
+      "reduce_crossing_wall": true,
+      "seam_position": "aligned",
+      "brim_type": "no_brim"
+    }
+  },
+  "algorithms": [
+    { "name": "small_area_flow_comp", "kind": "native" }
+  ],
+  "layout": {
+    "arrange": true,
+    "print_sequence": "by object"
+  }
+}
