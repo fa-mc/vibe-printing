@@ -6,7 +6,7 @@ import argparse
 import json
 from typing import Any
 
-from . import advisor, algorithms, bambu_connect, bambu_lan, gui, inventory, presets, slicer, spoolman
+from . import advisor, algorithms, bambu_connect, bambu_lan, calibration, calibration_cv, camera, gui, inventory, presets, slicer, spoolman
 from .config import load_settings
 
 
@@ -189,6 +189,55 @@ def main(argv: list[str] | None = None) -> int:
     sp_sm = sp_sub.add_parser("sync-spoolman", help="Sync inventory with Spoolman")
     sp_sm.add_argument("--direction", choices=("pull", "push"), default="pull")
     sp_sm.add_argument("--force", action="store_true")
+
+    p_cal = sub.add_parser("calibrate", help="Vision Auto-Flow & Pressure Advance calibration for P1S/X1/A1")
+    cal_sub = p_cal.add_subparsers(dest="cal_cmd", required=True)
+
+    cal_sub.add_parser("cameras", help="List available surface-image camera sources")
+
+    cal_gen = cal_sub.add_parser("generate", help="Generate & slice a Flow Ratio / Pressure Advance calibration plate")
+    cal_gen.add_argument("--filament", required=True)
+    cal_gen.add_argument("--mode", choices=calibration.VALID_MODES, default="both")
+    cal_gen.add_argument("--pass-type", choices=("yolo", "fine"), default="yolo")
+    cal_gen.add_argument("--flow-deltas", default=None, help="Comma-separated flow deltas, e.g. -0.06,-0.04,-0.02,0,0.02,0.04,0.06")
+    cal_gen.add_argument("--k-values", default=None, help="Comma-separated PA K values, e.g. 0.00,0.02,0.04,0.06")
+    cal_gen.add_argument("--k-start", type=float, default=calibration.DEFAULT_PA_START)
+    cal_gen.add_argument("--k-end", type=float, default=calibration.DEFAULT_PA_END)
+    cal_gen.add_argument("--k-step", type=float, default=calibration.DEFAULT_PA_STEP)
+    cal_gen.add_argument("--process", default=None)
+    cal_gen.add_argument("--machine", default=None)
+    cal_gen.add_argument("--plate-type", default="Textured PEI Plate")
+    cal_gen.add_argument("--nozzle", type=float, default=None)
+    cal_gen.add_argument("--spool-id", default=None)
+    cal_gen.add_argument("--engine", choices=("orca", "bambu"), default=None)
+    cal_gen.add_argument("--direct-gcode", action="store_true")
+    cal_gen.add_argument("--bambu-connect", action="store_true", help="Hand output to Bambu Connect")
+
+    cal_ana = cal_sub.add_parser("analyze", help="Capture/load plate photo, rectify, score chips & build contact sheet")
+    cal_ana.add_argument("target", help="Path to calibration .gcode.3mf or *.calibration.json")
+    cal_ana.add_argument("--source", choices=camera.VALID_CAMERA_SOURCES, default="auto")
+    cal_ana.add_argument("--image", default=None, help="Local photo path (phone or macro camera)")
+    cal_ana.add_argument("--camera-url", default=None, help="HTTP(S) snapshot URL")
+    cal_ana.add_argument("--usb-index", type=int, default=0)
+    cal_ana.add_argument("--no-light", action="store_true", help="Do not toggle P1S chamber LED before capture")
+    cal_ana.add_argument("--corners", default=None, help="Explicit normalized TL,TR,BR,BL corners JSON, e.g. '[[0.1,0.2],[0.9,0.2],[0.9,0.9],[0.1,0.9]]'")
+
+    cal_app = cal_sub.add_parser("apply", help="Preview (--dry-run) or apply (--yes) calibrated flow & PA to preset")
+    cal_app.add_argument("--preset", required=True, help="Target filament preset name")
+    cal_app.add_argument("--flow-ratio", type=float, default=None)
+    cal_app.add_argument("--flow-delta", type=float, default=None)
+    cal_app.add_argument("--pa", "--pressure-advance", dest="pressure_advance", type=float, default=None)
+    cal_app.add_argument("--disable-pa", action="store_true", help="Write enable_pressure_advance=0 when saving pressure_advance")
+    cal_app.add_argument("--new-preset", default=None, help="Clone into a new user preset name (required for system presets)")
+    cal_app.add_argument("--nozzle", default="0.4")
+    cal_app.add_argument("--spool-id", default=None)
+    cal_app.add_argument("--sensor", default="vision_camera")
+    cal_app.add_argument("--confidence", type=float, default=None)
+    cal_app.add_argument("--calibration-id", default=None)
+    cal_app.add_argument("--contact-sheet", default=None)
+    cal_app.add_argument("--notes", default="")
+    cal_app.add_argument("--dry-run", action="store_true")
+    cal_app.add_argument("--yes", action="store_true", help="Confirm applying calibration changes to preset")
 
     args = parser.parse_args(argv)
     s = load_settings()
@@ -383,6 +432,69 @@ def main(argv: list[str] | None = None) -> int:
                 direction=args.direction,
                 force=args.force,
             ), indent=2))
+    elif args.cmd == "calibrate":
+        if args.cal_cmd == "cameras":
+            print(json.dumps(camera.list_camera_sources(s), indent=2))
+        elif args.cal_cmd == "generate":
+            deltas = [float(x.strip()) for x in args.flow_deltas.split(",") if x.strip()] if args.flow_deltas else None
+            ks = [float(x.strip()) for x in args.k_values.split(",") if x.strip()] if args.k_values else None
+            res = calibration.generate_calibration_job(
+                s,
+                filament=args.filament,
+                mode=args.mode,
+                pass_type=args.pass_type,
+                flow_deltas=deltas,
+                k_values=ks,
+                k_start=args.k_start,
+                k_end=args.k_end,
+                k_step=args.k_step,
+                process=args.process,
+                machine=args.machine,
+                plate_type=args.plate_type,
+                nozzle_diameter=args.nozzle,
+                spool_id=args.spool_id,
+                engine=args.engine,
+                direct_gcode=args.direct_gcode,
+            )
+            out = res.to_dict()
+            if args.bambu_connect:
+                out["bambu_connect_url"] = bambu_connect.send(res.sliced_file)
+            print(json.dumps(out, indent=2))
+        elif args.cal_cmd == "analyze":
+            is_json = args.target.lower().endswith(".json")
+            corners = json.loads(args.corners) if args.corners else None
+            res = calibration_cv.analyze_calibration_capture(
+                s,
+                sliced_file=None if is_json else args.target,
+                manifest_path=args.target if is_json else None,
+                camera_source=args.source,
+                image_path=args.image,
+                camera_url=args.camera_url,
+                usb_index=args.usb_index,
+                ensure_light=not args.no_light,
+                plate_corners_norm=corners,
+            )
+            print(json.dumps(res, indent=2))
+        elif args.cal_cmd == "apply":
+            res = calibration.apply_calibration_result(
+                s,
+                filament_preset=args.preset,
+                flow_ratio=args.flow_ratio,
+                flow_delta=args.flow_delta,
+                pressure_advance=args.pressure_advance,
+                enable_pressure_advance=not args.disable_pa,
+                new_preset_name=args.new_preset,
+                nozzle_diameter=args.nozzle,
+                spool_id=args.spool_id,
+                sensor=args.sensor,
+                confidence=args.confidence,
+                calibration_id=args.calibration_id,
+                contact_sheet_path=args.contact_sheet,
+                notes=args.notes,
+                dry_run=args.dry_run,
+                user_confirmed=args.yes,
+            )
+            print(json.dumps(res, indent=2))
     return 0
 
 

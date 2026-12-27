@@ -67,6 +67,7 @@
       <aside class="inspector-pane">
         <div class="tab-bar">
           <button class="tab active" data-tab="slice">Settings & Algos</button>
+          <button class="tab" data-tab="calibrate">Calibrate</button>
           <button class="tab" data-tab="intent">Intent & Job</button>
           <button class="tab" data-tab="search">722 Keys</button>
         </div>
@@ -127,6 +128,89 @@
             <label id="override-intent-wrap" class="toggle-chip hidden" title="By default, designer ManufacturingIntent settings are preserved. Check to allow algorithms/overrides to replace them."><input type="checkbox" id="override-intent-toggle" /> Override CAD intent</label>
             <button id="ask-print-btn" class="btn hidden">Ask Agent to Print…</button>
           </div>
+        </div>
+
+        <div id="tab-calibrate" class="tab-body">
+          <div class="info-block">
+            <h4>P1S Vision Auto-Flow & Pressure Advance</h4>
+            <div class="cal-muted">Generate a compact Flow Ratio + PA chevron plate for your active filament, print it, then capture via P1S LAN camera or phone photo.</div>
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label>Mode</label>
+              <select id="cal-mode">
+                <option value="both" selected>Flow + PA (Combined)</option>
+                <option value="flow">Flow Ratio Only</option>
+                <option value="pressure_advance">Pressure Advance Only</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Flow Pass</label>
+              <select id="cal-pass">
+                <option value="yolo" selected>YOLO (-6%..+6%)</option>
+                <option value="fine">Fine (-4%..+4%)</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="cal-grid-3">
+            <div class="field">
+              <label>PA Start</label>
+              <input id="cal-k-start" type="number" step="0.005" min="0" max="0.2" value="0.00" />
+            </div>
+            <div class="field">
+              <label>PA End</label>
+              <input id="cal-k-end" type="number" step="0.005" min="0" max="0.25" value="0.08" />
+            </div>
+            <div class="field">
+              <label>PA Step</label>
+              <input id="cal-k-step" type="number" step="0.005" min="0.002" max="0.05" value="0.01" />
+            </div>
+          </div>
+
+          <button id="cal-gen-btn" class="btn btn-primary">Generate Calibration Plate</button>
+          <div id="cal-job-status" class="info-block hidden"></div>
+
+          <div class="section-title">Capture &amp; Vision Analysis</div>
+          <div class="field-row">
+            <div class="field">
+              <label>Camera Source</label>
+              <select id="cal-source">
+                <option value="auto" selected>Auto</option>
+                <option value="bambu_lan">P1S LAN Camera</option>
+                <option value="file">Local / Phone Photo</option>
+                <option value="http">HTTP Snapshot URL</option>
+              </select>
+            </div>
+            <div class="field">
+              <label>Photo Path / URL</label>
+              <input id="cal-img-input" type="text" placeholder="optional for P1S LAN" />
+            </div>
+          </div>
+          <button id="cal-analyze-btn" class="btn btn-accent">Capture &amp; Score Plate</button>
+          <div id="cal-analysis-out" class="info-block hidden"></div>
+
+          <div class="section-title">Review &amp; Apply to Filament Preset</div>
+          <div class="field-row">
+            <div class="field">
+              <label>Flow Ratio</label>
+              <input id="cal-apply-flow" type="number" step="0.001" min="0.7" max="1.3" placeholder="e.g. 0.960" />
+            </div>
+            <div class="field">
+              <label>PA K-Factor</label>
+              <input id="cal-apply-pa" type="number" step="0.001" min="0" max="0.25" placeholder="e.g. 0.030" />
+            </div>
+          </div>
+          <div class="field">
+            <label>Clone as New Preset (required for system presets)</label>
+            <input id="cal-new-preset" type="text" placeholder="leave blank to update user preset in place" />
+          </div>
+          <div class="cal-actions">
+            <button id="cal-preview-btn" class="btn">Preview Diff</button>
+            <button id="cal-apply-btn" class="btn btn-primary" disabled>Confirm &amp; Apply</button>
+          </div>
+          <div id="cal-apply-out" class="info-block hidden"></div>
         </div>
 
         <div id="tab-intent" class="tab-body">

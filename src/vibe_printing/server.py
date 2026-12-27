@@ -10,7 +10,7 @@ from typing import Any
 import mcp.types as mcp_types
 from mcp.server.fastmcp import FastMCP
 
-from . import advisor, algorithms, bambu_cam, bambu_connect, bambu_lan, gui, inventory, monitor, presets, preview, slicer, spoolman
+from . import advisor, algorithms, bambu_cam, bambu_connect, bambu_lan, calibration, calibration_cv, camera, gui, inventory, monitor, presets, preview, slicer, spoolman
 from .config import load_settings
 
 mcp = FastMCP("vibe-printing")
@@ -429,6 +429,91 @@ def app_search_settings(query: str, limit: int = 30) -> list[dict[str, str]]:
     return presets.search_settings(query, limit=limit)
 
 
+@mcp.tool(meta=APP_ONLY_META)
+def app_generate_calibration_job(
+    filament: str,
+    mode: str = "both",
+    pass_type: str = "yolo",
+    process: str | None = None,
+    machine: str | None = None,
+    plate_type: str = "Textured PEI Plate",
+    k_start: float = calibration.DEFAULT_PA_START,
+    k_end: float = calibration.DEFAULT_PA_END,
+    k_step: float = calibration.DEFAULT_PA_STEP,
+    spool_id: str | None = None,
+    direct_gcode: bool = False,
+) -> dict[str, Any]:
+    """Generate a Flow Ratio / Pressure Advance calibration plate directly from the Slicer UI."""
+    return calibration.generate_calibration_job(
+        _settings(),
+        filament=filament,
+        mode=mode,
+        pass_type=pass_type,
+        process=process,
+        machine=machine,
+        plate_type=plate_type,
+        k_start=k_start,
+        k_end=k_end,
+        k_step=k_step,
+        spool_id=spool_id,
+        direct_gcode=direct_gcode,
+    ).to_dict()
+
+
+@mcp.tool(meta=APP_ONLY_META)
+def app_analyze_calibration_capture(
+    sliced_file: str | None = None,
+    manifest_path: str | None = None,
+    camera_source: str = "auto",
+    image_path: str | None = None,
+    camera_url: str | None = None,
+    ensure_light: bool = True,
+) -> dict[str, Any]:
+    """Run vision calibration analysis from the Slicer UI."""
+    return calibration_cv.analyze_calibration_capture(
+        _settings(),
+        sliced_file=sliced_file,
+        manifest_path=manifest_path,
+        camera_source=camera_source,
+        image_path=image_path,
+        camera_url=camera_url,
+        ensure_light=ensure_light,
+    )
+
+
+@mcp.tool(meta=APP_ONLY_META)
+def app_apply_calibration_result(
+    filament_preset: str,
+    flow_ratio: float | None = None,
+    pressure_advance: float | None = None,
+    new_preset_name: str | None = None,
+    nozzle_diameter: str = "0.4",
+    spool_id: str | None = None,
+    sensor: str = "vision_camera",
+    confidence: float | None = None,
+    calibration_id: str | None = None,
+    contact_sheet_path: str | None = None,
+    dry_run: bool = False,
+    user_confirmed: bool = False,
+) -> dict[str, Any]:
+    """Preview or apply calibration results from the Slicer UI (requires explicit user confirmation)."""
+    return calibration.apply_calibration_result(
+        _settings(),
+        filament_preset=filament_preset,
+        flow_ratio=flow_ratio,
+        pressure_advance=pressure_advance,
+        new_preset_name=new_preset_name,
+        nozzle_diameter=nozzle_diameter,
+        spool_id=spool_id,
+        sensor=sensor,
+        confidence=confidence,
+        calibration_id=calibration_id,
+        contact_sheet_path=contact_sheet_path,
+        dry_run=dry_run,
+        user_confirmed=user_confirmed,
+    )
+
+
 @mcp.tool()
 def compare_slices(
     model_path: str,
@@ -670,6 +755,7 @@ def start_print_monitor(
     light_policy: str = "keep_on",
     session_id: str | None = None,
     notes: str | None = None,
+    known_issues: list[str] | None = None,
     spool_id: str | None = None,
     ams_slot: int | None = None,
     ams_unit: int = 1,
@@ -685,6 +771,7 @@ def start_print_monitor(
         light_policy=light_policy,
         session_id=session_id,
         notes=notes,
+        known_issues=known_issues,
         spool_id=spool_id,
         ams_slot=ams_slot,
         ams_unit=ams_unit,
@@ -718,6 +805,21 @@ def record_monitor_verdict(
         failure_modes=failure_modes,
         evidence=evidence,
         session_id=session_id,
+    )
+
+
+@mcp.tool()
+def acknowledge_monitor_issue(
+    note: str,
+    session_id: str | None = None,
+    clear_strikes: bool = True,
+) -> dict[str, Any]:
+    """Record a user-approved cosmetic defect so future vision checks don't re-flag it unless worsening."""
+    return monitor.acknowledge_issue(
+        _settings(),
+        note=note,
+        session_id=session_id,
+        clear_strikes=clear_strikes,
     )
 
 
@@ -933,6 +1035,131 @@ def sync_spoolman(
 ) -> dict[str, Any]:
     """Synchronize local spool inventory with a configured Spoolman server ('pull' or 'push')."""
     return spoolman.sync_with_spoolman(_settings(), direction=direction, force=force)
+
+
+# --- Vision Auto-Calibration (Flow Ratio & Pressure Advance) ----------------
+
+
+@mcp.tool()
+def list_camera_sources() -> list[dict[str, Any]]:
+    """List available surface_image camera sources (Bambu P1S LAN port-6000, HTTP snapshot, USB macro, local photo)."""
+    return camera.list_camera_sources(_settings())
+
+
+@mcp.tool(meta=INLINE_UI_META)
+def generate_calibration_job(
+    filament: str,
+    mode: str = "both",
+    pass_type: str = "yolo",
+    flow_deltas: list[float] | None = None,
+    k_values: list[float] | None = None,
+    k_start: float = calibration.DEFAULT_PA_START,
+    k_end: float = calibration.DEFAULT_PA_END,
+    k_step: float = calibration.DEFAULT_PA_STEP,
+    process: str | None = None,
+    machine: str | None = None,
+    plate_type: str = "Textured PEI Plate",
+    nozzle_diameter: float | None = None,
+    spool_id: str | None = None,
+    engine: str | None = None,
+    direct_gcode: bool = False,
+) -> dict[str, Any]:
+    """Generate and slice a Flow Ratio (YOLO/Fine) and/or Pressure Advance (K chevron) calibration .gcode.3mf for P1S/X1/A1.
+
+    mode: 'both' (default) | 'flow' | 'pressure_advance'.
+    pass_type: 'yolo' (-6%..+6% in 2% steps) | 'fine' (-4%..+4% in 1% steps) | 'custom' (with flow_deltas).
+    """
+    return calibration.generate_calibration_job(
+        _settings(),
+        filament=filament,
+        mode=mode,
+        pass_type=pass_type,
+        flow_deltas=flow_deltas,
+        k_values=k_values,
+        k_start=k_start,
+        k_end=k_end,
+        k_step=k_step,
+        process=process,
+        machine=machine,
+        plate_type=plate_type,
+        nozzle_diameter=nozzle_diameter,
+        spool_id=spool_id,
+        engine=engine,
+        direct_gcode=direct_gcode,
+    ).to_dict()
+
+
+@mcp.tool()
+def analyze_calibration_capture(
+    sliced_file: str | None = None,
+    manifest_path: str | None = None,
+    camera_source: str = "auto",
+    image_path: str | None = None,
+    camera_url: str | None = None,
+    usb_index: int = 0,
+    ensure_light: bool = True,
+    plate_corners_norm: list[list[float]] | None = None,
+    timeout: float = 12.0,
+) -> dict[str, Any]:
+    """Capture or load a photo of a printed calibration plate, rectify, score Flow & PA candidates, and build a contact sheet.
+
+    camera_source: 'auto' | 'bambu_lan' | 'file' | 'http' | 'usb'.
+    Inspect the returned contact_sheet_path visually before confirming preset changes with apply_calibration_result.
+    """
+    return calibration_cv.analyze_calibration_capture(
+        _settings(),
+        sliced_file=sliced_file,
+        manifest_path=manifest_path,
+        camera_source=camera_source,
+        image_path=image_path,
+        camera_url=camera_url,
+        usb_index=usb_index,
+        ensure_light=ensure_light,
+        plate_corners_norm=plate_corners_norm,
+        timeout=timeout,
+    )
+
+
+@mcp.tool()
+def apply_calibration_result(
+    filament_preset: str,
+    flow_ratio: float | None = None,
+    flow_delta: float | None = None,
+    pressure_advance: float | None = None,
+    enable_pressure_advance: bool = True,
+    new_preset_name: str | None = None,
+    nozzle_diameter: str = "0.4",
+    spool_id: str | None = None,
+    sensor: str = "vision_camera",
+    confidence: float | None = None,
+    calibration_id: str | None = None,
+    contact_sheet_path: str | None = None,
+    notes: str = "",
+    dry_run: bool = False,
+    user_confirmed: bool = False,
+) -> dict[str, Any]:
+    """Preview (dry_run=True) or apply (user_confirmed=True) calibrated flow_ratio & pressure_advance to a filament preset and spool inventory.
+
+    System presets are never mutated directly; pass new_preset_name to clone into user profiles.
+    """
+    return calibration.apply_calibration_result(
+        _settings(),
+        filament_preset=filament_preset,
+        flow_ratio=flow_ratio,
+        flow_delta=flow_delta,
+        pressure_advance=pressure_advance,
+        enable_pressure_advance=enable_pressure_advance,
+        new_preset_name=new_preset_name,
+        nozzle_diameter=nozzle_diameter,
+        spool_id=spool_id,
+        sensor=sensor,
+        confidence=confidence,
+        calibration_id=calibration_id,
+        contact_sheet_path=contact_sheet_path,
+        notes=notes,
+        dry_run=dry_run,
+        user_confirmed=user_confirmed,
+    )
 
 
 def main() -> None:

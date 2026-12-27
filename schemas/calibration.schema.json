@@ -1,0 +1,107 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/fa-mc/vibe-printing/schemas/calibration.schema.json",
+  "title": "CalibrationPlateManifest",
+  "description": "Metadata embedded in Metadata/vibe_calibration.json (and sibling *.calibration.json) describing exact bed coordinates and target parameters of a Flow Ratio and/or Pressure Advance calibration plate.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "calibration_id",
+    "mode",
+    "created_at",
+    "filament",
+    "nozzle_diameter_mm",
+    "baseline_flow_ratio",
+    "plate_bounds_mm",
+    "fiducials",
+    "flow_chips",
+    "pa_chevrons"
+  ],
+  "properties": {
+    "schema_version": { "type": "string", "const": "1.0" },
+    "calibration_id": { "type": "string", "minLength": 1 },
+    "mode": { "type": "string", "enum": ["flow", "pressure_advance", "both"] },
+    "pass_type": { "type": "string", "enum": ["yolo", "fine", "custom"] },
+    "generation_mode": { "type": "string", "enum": ["sliced", "direct_gcode"] },
+    "created_at": { "type": "string", "format": "date-time" },
+    "filament": { "type": "string", "minLength": 1 },
+    "filament_type": { "type": "string" },
+    "machine": { "type": "string" },
+    "process": { "type": "string" },
+    "plate_type": { "type": "string" },
+    "spool_id": { "type": ["string", "null"] },
+    "nozzle_diameter_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "layer_height_mm": { "type": "number", "exclusiveMinimum": 0 },
+    "baseline_flow_ratio": { "type": "number", "exclusiveMinimum": 0 },
+    "baseline_pressure_advance": { "type": ["number", "null"], "minimum": 0 },
+    "sliced_file": { "type": ["string", "null"] },
+    "plate_bounds_mm": { "$ref": "#/$defs/bboxMm" },
+    "fiducials": {
+      "type": "array",
+      "minItems": 4,
+      "items": {
+        "type": "object",
+        "required": ["id", "corner", "x_mm", "y_mm", "bbox_mm"],
+        "properties": {
+          "id": { "type": "string" },
+          "corner": { "type": "string", "enum": ["tl", "tr", "br", "bl"] },
+          "x_mm": { "type": "number" },
+          "y_mm": { "type": "number" },
+          "bbox_mm": { "$ref": "#/$defs/bboxMm" }
+        }
+      }
+    },
+    "flow_chips": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "index", "label", "delta", "effective_flow_ratio", "bbox_mm"],
+        "properties": {
+          "id": { "type": "string" },
+          "index": { "type": "integer", "minimum": 0 },
+          "label": { "type": "string" },
+          "delta": { "type": "number" },
+          "effective_flow_ratio": { "type": "number", "exclusiveMinimum": 0 },
+          "bbox_mm": { "$ref": "#/$defs/bboxMm" },
+          "modified_extrusions": { "type": "integer", "minimum": 0 }
+        }
+      }
+    },
+    "pa_chevrons": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "index", "label", "k_value", "apex_mm", "bbox_mm"],
+        "properties": {
+          "id": { "type": "string" },
+          "index": { "type": "integer", "minimum": 0 },
+          "label": { "type": "string" },
+          "k_value": { "type": "number", "minimum": 0 },
+          "apex_mm": {
+            "type": "object",
+            "required": ["x", "y"],
+            "properties": {
+              "x": { "type": "number" },
+              "y": { "type": "number" }
+            }
+          },
+          "bbox_mm": { "$ref": "#/$defs/bboxMm" },
+          "m900_injections": { "type": "integer", "minimum": 0 },
+          "matched_extrusions": { "type": "integer", "minimum": 0 }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "bboxMm": {
+      "type": "object",
+      "required": ["x_min", "x_max", "y_min", "y_max"],
+      "properties": {
+        "x_min": { "type": "number" },
+        "x_max": { "type": "number" },
+        "y_min": { "type": "number" },
+        "y_max": { "type": "number" }
+      }
+    }
+  }
+}

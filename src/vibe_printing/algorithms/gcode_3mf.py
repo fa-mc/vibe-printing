@@ -68,6 +68,7 @@ def package_gcode_to_3mf(
     filament_density: float = 1.24,
     estimated_seconds: int = 600,
     color_hex: str = "#00AE42",
+    nozzle_diameter: float = 0.4,
 ) -> Path:
     """Wrap raw or FullControl G-code into a minimal Bambu/Orca-compatible .gcode.3mf."""
     total_e_mm, layers = _estimate_gcode_metrics(gcode_text)
@@ -100,7 +101,7 @@ def package_gcode_to_3mf(
   <plate>
     <metadata key="index" value="1"/>
     <metadata key="printer_model_id" value="{printer_model}"/>
-    <metadata key="nozzle_diameters" value="0.4"/>
+    <metadata key="nozzle_diameters" value="{nozzle_diameter:g}"/>
     <metadata key="prediction" value="{estimated_seconds}"/>
     <metadata key="weight" value="{used_g}"/>
     <metadata key="filament_maps" value="1"/>
@@ -114,7 +115,7 @@ def package_gcode_to_3mf(
         "filament_ids": [0],
         "first_extruder": 0,
         "is_seq_print": False,
-        "nozzle_diameter": 0.4,
+        "nozzle_diameter": float(nozzle_diameter),
         "version": 2,
     })
     project_settings = json.dumps({

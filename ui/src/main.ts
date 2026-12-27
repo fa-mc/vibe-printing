@@ -50,6 +50,9 @@ let totalLayers = 0;
 let currentLayer = 1;
 let playTimer: number | null = null;
 let dirtyOverrides = false;
+let currentCalJob: any = null;
+let currentCalAnalysis: any = null;
+let calPreviewKey: string | null = null;
 const selectedAlgos = new Set<string>();
 const customOverrides: Record<string, unknown> = {};
 const layerCache = new Map<string, GcodeLayerData>();
@@ -756,6 +759,10 @@ function wireEvents(): void {
 
   $<HTMLSelectElement>("source-select").addEventListener("change", (e) => {
     const val = (e.target as HTMLSelectElement).value;
+    currentCalJob = null;
+    currentCalAnalysis = null;
+    calPreviewKey = null;
+    $<HTMLButtonElement>("cal-apply-btn").disabled = true;
     if (val.startsWith("sliced:")) {
       void loadPreview({ slicedFile: val.slice(7), resetSelection: true });
     } else if (val.startsWith("model:")) {
@@ -862,6 +869,203 @@ function wireEvents(): void {
       }
     }, 180);
   });
+
+  function resetCalPreview(): void {
+    calPreviewKey = null;
+    $<HTMLButtonElement>("cal-apply-btn").disabled = true;
+  }
+
+  for (const id of ["cal-apply-flow", "cal-apply-pa", "cal-new-preset", "filament-select"]) {
+    $(id).addEventListener("input", resetCalPreview);
+    $(id).addEventListener("change", resetCalPreview);
+  }
+
+  $("cal-gen-btn").addEventListener("click", async () => {
+    const filament = $<HTMLSelectElement>("filament-select").value;
+    if (!filament) {
+      showToast("Select a filament preset first", true);
+      return;
+    }
+    const btn = $<HTMLButtonElement>("cal-gen-btn");
+    btn.disabled = true;
+    showToast("Generating calibration plate…");
+    try {
+      const kStartRaw = parseFloat($<HTMLInputElement>("cal-k-start").value);
+      const kEndRaw = parseFloat($<HTMLInputElement>("cal-k-end").value);
+      const kStepRaw = parseFloat($<HTMLInputElement>("cal-k-step").value);
+      const res = await callTool<any>("app_generate_calibration_job", {
+        filament,
+        mode: $<HTMLSelectElement>("cal-mode").value,
+        pass_type: $<HTMLSelectElement>("cal-pass").value,
+        process: $<HTMLSelectElement>("process-select").value || undefined,
+        machine: $<HTMLSelectElement>("machine-select").value || undefined,
+        plate_type: $<HTMLSelectElement>("plate-select").value || "Textured PEI Plate",
+        k_start: Number.isFinite(kStartRaw) ? kStartRaw : 0.0,
+        k_end: Number.isFinite(kEndRaw) ? kEndRaw : 0.08,
+        k_step: Number.isFinite(kStepRaw) ? kStepRaw : 0.01,
+      });
+      currentCalJob = res;
+      const box = $("cal-job-status");
+      box.classList.remove("hidden");
+      box.innerHTML =
+        `<h4>Plate Ready · ${esc(res.calibration_id)}</h4>` +
+        `<div class="kv"><span>Mode</span><strong>${esc(res.mode)} (${esc(res.generation_mode)})</strong></div>` +
+        `<div class="kv"><span>Flow Chips</span><strong>${esc((res.flow_chips || []).length)}</strong></div>` +
+        `<div class="kv"><span>PA Chevrons</span><strong>${esc((res.pa_chevrons || []).length)}</strong></div>` +
+        `<div class="kv"><span>Est. Time / Mass</span><strong>${esc(res.print_time || "-")} · ${esc(res.filament_grams ?? "-")} g</strong></div>`;
+      if (res.sliced_file) {
+        await refreshWorkspace();
+        await loadPreview({ modelPath: res.model_3mf_path || null, slicedFile: res.sliced_file, layer: 1 });
+      }
+      showToast("Calibration plate ready");
+    } catch (err: any) {
+      showToast(err?.message || "Calibration generation failed", true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("cal-analyze-btn").addEventListener("click", async () => {
+    const target = currentCalJob?.sliced_file || currentSlicedFile;
+    if (!target) {
+      showToast("Generate or select a calibration .gcode.3mf first", true);
+      return;
+    }
+    const src = $<HTMLSelectElement>("cal-source").value;
+    const rawInput = $<HTMLInputElement>("cal-img-input").value.trim();
+    const args: Record<string, unknown> = {
+      sliced_file: target,
+      camera_source: src,
+      ensure_light: true,
+    };
+    if (src === "http" || (src === "auto" && /^https?:\/\//i.test(rawInput))) {
+      if (rawInput) args.camera_url = rawInput;
+    } else if (rawInput) {
+      args.image_path = rawInput;
+    }
+
+    const btn = $<HTMLButtonElement>("cal-analyze-btn");
+    btn.disabled = true;
+    showToast("Capturing & scoring calibration plate…");
+    try {
+      const res = await callTool<any>("app_analyze_calibration_capture", args);
+      currentCalAnalysis = res;
+      const rec = res.cv_recommendation || {};
+      if (rec.recommended_flow_ratio != null) {
+        $<HTMLInputElement>("cal-apply-flow").value = String(rec.recommended_flow_ratio);
+      }
+      if (rec.recommended_pressure_advance != null) {
+        $<HTMLInputElement>("cal-apply-pa").value = String(rec.recommended_pressure_advance);
+      }
+      resetCalPreview();
+      const box = $("cal-analysis-out");
+      box.classList.remove("hidden");
+      const warnHtml = (res.warnings || []).map((w: string) => `<div class="cal-warn">⚠ ${esc(w)}</div>`).join("");
+      box.innerHTML =
+        `<h4>Vision Score (${esc(res.capture?.source || src)})</h4>` +
+        `<div class="kv"><span>CV Flow Ratio</span><strong>${esc(rec.recommended_flow_ratio ?? "-")} (${esc(rec.flow_confidence ?? "-")})</strong></div>` +
+        `<div class="kv"><span>CV PA K-Factor</span><strong>${esc(rec.recommended_pressure_advance ?? "-")} (${esc(rec.pa_confidence ?? "-")})</strong></div>` +
+        `<div class="kv"><span>Contact Sheet</span><strong>${esc(res.contact_sheet_path || "-")}</strong></div>` +
+        warnHtml;
+      showToast("Calibration analysis complete — review diff before applying");
+    } catch (err: any) {
+      showToast(err?.message || "Calibration analysis failed", true);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  async function runCalApply(dryRun: boolean): Promise<void> {
+    const filament = $<HTMLSelectElement>("filament-select").value;
+    if (!filament) {
+      showToast("Select a filament preset first", true);
+      return;
+    }
+    const flowStr = $<HTMLInputElement>("cal-apply-flow").value.trim();
+    const paStr = $<HTMLInputElement>("cal-apply-pa").value.trim();
+    const newPreset = $<HTMLInputElement>("cal-new-preset").value.trim();
+    const flowVal = flowStr ? parseFloat(flowStr) : undefined;
+    const paVal = paStr ? parseFloat(paStr) : undefined;
+    if ((flowVal !== undefined && !Number.isFinite(flowVal)) || (paVal !== undefined && !Number.isFinite(paVal))) {
+      showToast("Flow Ratio and PA K-Factor must be valid finite numbers", true);
+      return;
+    }
+    if (flowVal === undefined && paVal === undefined) {
+      showToast("Enter a Flow Ratio and/or PA K-Factor first", true);
+      return;
+    }
+    const key = JSON.stringify({ filament, flowVal, paVal, newPreset });
+    if (!dryRun && calPreviewKey !== key) {
+      showToast("Click Preview Diff first to verify exact changes", true);
+      return;
+    }
+    const prevBtn = $<HTMLButtonElement>("cal-preview-btn");
+    const appBtn = $<HTMLButtonElement>("cal-apply-btn");
+    prevBtn.disabled = true;
+    appBtn.disabled = true;
+    try {
+      const nozzle =
+        currentCalJob?.nozzle_diameter_mm ??
+        currentCalAnalysis?.cv_recommendation?.nozzle_diameter_mm ??
+        "0.4";
+      const res = await callTool<any>("app_apply_calibration_result", {
+        filament_preset: filament,
+        flow_ratio: flowVal,
+        pressure_advance: paVal,
+        new_preset_name: newPreset || undefined,
+        nozzle_diameter: String(nozzle),
+        sensor: currentCalAnalysis?.capture?.sensor_id || "vision_camera",
+        confidence:
+          currentCalAnalysis?.cv_recommendation?.flow_confidence ??
+          currentCalAnalysis?.cv_recommendation?.pa_confidence ??
+          undefined,
+        calibration_id: currentCalJob?.calibration_id || currentCalAnalysis?.calibration_id || undefined,
+        contact_sheet_path: currentCalAnalysis?.contact_sheet_path || undefined,
+        dry_run: dryRun,
+        user_confirmed: !dryRun,
+      });
+      const box = $("cal-apply-out");
+      box.classList.remove("hidden");
+      const diff = res.diff || {};
+      const rows = Object.entries(diff)
+        .map(([k, v]: [string, any]) => `<div class="kv"><span>${esc(k)}</span><strong>${esc(v.before)} → ${esc(v.after)}</strong></div>`)
+        .join("");
+      const warns = (res.warnings || []).map((w: string) => `<div class="cal-warn">⚠ ${esc(w)}</div>`).join("");
+      box.innerHTML =
+        `<h4>${dryRun ? "Preview Diff" : "Applied"} · ${esc(res.target_preset)}</h4>` +
+        `<div class="kv"><span>Action</span><strong>${esc(res.action)}</strong></div>` +
+        rows +
+        warns;
+      if (dryRun) {
+        calPreviewKey = key;
+        appBtn.disabled = false;
+        showToast("Diff preview ready — click Confirm & Apply to save");
+      } else {
+        resetCalPreview();
+        await refreshWorkspace();
+        showToast(`Saved calibration to ${res.target_preset}`);
+      }
+    } finally {
+      prevBtn.disabled = false;
+      appBtn.disabled = calPreviewKey !== key;
+    }
+  }
+
+  $("cal-preview-btn").addEventListener("click", async () => {
+    try {
+      await runCalApply(true);
+    } catch (err: any) {
+      showToast(err?.message || "Preview failed", true);
+    }
+  });
+
+  $("cal-apply-btn").addEventListener("click", async () => {
+    try {
+      await runCalApply(false);
+    } catch (err: any) {
+      showToast(err?.message || "Apply failed", true);
+    }
+  });
 }
 
 // Register MCP App lifecycle handlers BEFORE connect()
@@ -888,11 +1092,17 @@ app.ontoolresult = async (result) => {
     });
     return;
   }
-  // Inline result from slice_model
+  // Inline result from slice_model or generate_calibration_job
   if (sc.sliced_file) {
+    if (sc.calibration_id) {
+      currentCalJob = sc;
+      currentCalAnalysis = null;
+      calPreviewKey = null;
+      $<HTMLButtonElement>("cal-apply-btn").disabled = true;
+    }
     if (!workspace) await refreshWorkspace();
     await loadPreview({
-      modelPath: sc.model || null,
+      modelPath: sc.model || sc.model_3mf_path || null,
       slicedFile: sc.sliced_file,
       layer: 1,
     });

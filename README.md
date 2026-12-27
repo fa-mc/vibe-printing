@@ -18,6 +18,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full system architect
   * **G-code post-processors (applied inside `.gcode.3mf` with MD5 updates):** `bricklayers` (staggered interlocking wall loops), `nonplanar_infill` (bounded sinusoidal Z-wave infill), and `external_script` hooks.
   * **Programmatic G-code packaging:** Wrap raw or FullControl G-code into a Bambu-ready `.gcode.3mf` via `package_gcode`.
 * **Adaptive print monitoring:** Tiered MQTT telemetry + LAN camera + local CV pre-filtering + ephemeral vision inspection with safe auto-pause guardrails.
+* **Vision Auto-Flow & Pressure Advance calibration (P1S / X1 / A1):** Generates compact rigid-assembly `.gcode.3mf` calibration plates with 4 corner L-fiducials, YOLO/Fine Flow Ratio chips (exact per-chip relative-E scaling), and 90° Pressure Advance chevrons (per-chevron Bambu `M900 K... L1000 M10` injection), captures via P1S LAN port-6000 camera, phone photo, HTTP/MJPEG snapshot, or USB macro cam (`camera.py`), perspective-rectifies & scores tiles with a diagnostic contact sheet (`analyze_calibration_capture`), and safely updates presets + per-nozzle spool provenance + `ledger/calibrations.jsonl` upon confirmation (`apply_calibration_result`). See [`docs/PHASE2_AUTO_CALIBRATION.md`](docs/PHASE2_AUTO_CALIBRATION.md).
 * **`vibe-cading` & `vibe-cading-platform` contract (`*.print.json` & `ManufacturingIntent` v1.0):** Models carry manufacturing intent and CAD-applied tolerance metadata (`schemas/print_intent.schema.json`) so the slicer automatically avoids double-compensating XY clearances and elephant-foot relief.
 * **Built-in Slicer UI & Desktop Slicer Handoff:** Opens an interactive MCP App (`open_slicer_ui`) in Antigravity with a 3D plate & G-code layer viewer (including Bricklayers staggered walls and non-planar Z toolpaths), preset/algorithm controls, `open_in_slicer` desktop handoff to **OrcaSlicer GUI** (for seam/support painting) or **Bambu Studio**, and **Bambu Connect** / **LAN** printer delivery (`start_print` requires `user_confirmed=True`).
 
@@ -61,6 +62,12 @@ vibe-printing spools check .runtime/out/<job>/model.gcode.3mf --ams-slot 1
 
 # Open a sliced .gcode.3mf (or model + presets) in OrcaSlicer GUI for seam/support painting
 vibe-printing open model.3mf --filament "My PETG - Tuned" --algo scarf_seam
+
+# Vision Auto-Flow & Pressure Advance calibration for P1S (generate -> print -> analyze -> apply)
+vibe-printing calibrate generate --filament "My PETG - Tuned" --mode both --bambu-connect
+vibe-printing calibrate analyze .runtime/out/<job>/<cal>.gcode.3mf --image plate_photo.jpg
+vibe-printing calibrate apply --preset "My PETG - Tuned" --flow-ratio 0.96 --pa 0.032 --dry-run
+vibe-printing calibrate apply --preset "My PETG - Tuned" --flow-ratio 0.96 --pa 0.032 --spool-id polymaker-petg-blue-01 --yes
 ```
 
 ## Slicer UI Development
@@ -77,5 +84,6 @@ The Antigravity MCP App frontend lives in `ui/` and compiles into `src/vibe_prin
 * `VIBE_PRINTING_PRESETS_DIR` — override preset directory
 * `VIBE_PRINTING_INVENTORY_PATH` — override `inventory/spools.json` path
 * `SPOOLMAN_URL` — optional Spoolman base URL (e.g. `http://localhost:7912`) for opt-in pull/push sync
+* `VIBE_PRINTING_CAMERA_URL` — optional HTTP(S) still or MJPEG camera snapshot URL for vision calibration
 * `VIBE_PRINTING_DATADIR` — isolated `--datadir` passed to OrcaSlicer
 * `BAMBU_PRINTER_IP`, `BAMBU_PRINTER_SERIAL`, `BAMBU_ACCESS_CODE` — optional LAN status / AMS / direct print credentials

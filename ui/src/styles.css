@@ -398,6 +398,12 @@ select:focus, input:focus { border-color: var(--accent); }
   border: 1px solid var(--border);
   cursor: pointer;
 }
+
+.cal-muted { color: var(--fg-dim); font-size: 11px; }
+.cal-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+.cal-actions { display: flex; gap: 6px; }
+.cal-actions .btn { flex: 1; }
+.cal-warn { color: var(--warn, #f59e0b); margin-top: 4px; font-size: 10px; }
 .search-hit:hover { border-color: var(--accent); }
 .search-hit code { font-size: 11px; color: var(--fg); }
 .search-hit span { font-size: 10px; color: var(--fg-dim); }

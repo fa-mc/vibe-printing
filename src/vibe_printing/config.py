@@ -100,6 +100,7 @@ class Settings:
     data_dir: Path | None = None
     inventory_path: Path | None = None
     spoolman_url: str = ""
+    camera_url: str = ""
 
     def __post_init__(self) -> None:
         dd = self.data_dir if self.data_dir is not None else self.workspace_root
@@ -181,6 +182,7 @@ def load_settings(workspace_root: Path | None = None) -> Settings:
     inv_override = _env("VIBE_PRINTING_INVENTORY_PATH", "VIBE_PRINT_INVENTORY_PATH")
     inventory_path = Path(inv_override) if inv_override else (data_dir / "inventory" / "spools.json")
     spoolman_url = os.environ.get("SPOOLMAN_URL", "").strip()
+    camera_url = (_env("VIBE_PRINTING_CAMERA_URL", "VIBE_PRINT_CAMERA_URL", "") or "").strip()
 
     output_dir = Path(_env("VIBE_PRINTING_OUTPUT_DIR", "VIBE_PRINT_OUTPUT_DIR", str(ws / ".runtime" / "out")))
     orca_datadir = Path(_env("VIBE_PRINTING_DATADIR", "VIBE_PRINT_DATADIR", str(ws / ".runtime" / "orca_datadir")))
@@ -211,4 +213,5 @@ def load_settings(workspace_root: Path | None = None) -> Settings:
         data_dir=data_dir,
         inventory_path=inventory_path.resolve(),
         spoolman_url=spoolman_url,
+        camera_url=camera_url,
     )

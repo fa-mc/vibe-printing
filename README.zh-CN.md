@@ -18,6 +18,7 @@
   * **G-code 后处理器（直接作用于 `.gcode.3mf` 内部并更新 MD5）：** `bricklayers`（交错互锁壁面）、`nonplanar_infill`（有界正弦 Z 轴波浪填充）以及 `external_script` 外部脚本钩子。
   * **编程式 G-code 打包：** 通过 `package_gcode` 将原始 G-code 或 FullControl G-code 打包为可直接交由拓竹打印机使用的 `.gcode.3mf`。
 * **自适应打印监控：** 分层 MQTT 遥测 + 局域网摄像头 + 本地 CV 预筛选 + 按需视觉巡检，并配备安全的自动暂停保护机制。
+* **视觉自动流量与压力提前校准（P1S / X1 / A1）：** 自动生成紧凑的刚性装配 `.gcode.3mf` 校准测试盘（含 4 个角部 L 型定位基准、YOLO/Fine 流量比测试块精准逐块相对挤出缩放、以及 90° 压力提前 V 形测试条逐条注入拓竹 `M900 K... L1000 M10`），通过 P1S 局域网 6000 端口摄像头、手机照片、HTTP/MJPEG 快照或 USB 微距摄像头采集图像（`camera.py`），执行透视矫正与本地 CV 评分并输出诊断拼图（`analyze_calibration_capture`），经确认后安全写回耗材预设、按喷嘴合并耗材卷校准溯源并记录至 `ledger/calibrations.jsonl`（`apply_calibration_result`）。详见 [`docs/PHASE2_AUTO_CALIBRATION.md`](docs/PHASE2_AUTO_CALIBRATION.md)。
 * **`vibe-cading` 与 `vibe-cading-platform` 契约（`*.print.json` 与 `ManufacturingIntent` v1.0）：** 模型携带制造意图及 CAD 侧已应用的公差元数据（`schemas/print_intent.schema.json`），使切片器自动避免重复施加 XY 间隙与象脚补偿。
 * **内置切片 UI 与桌面切片软件交接：** 在 Antigravity 中打开交互式 MCP 应用（`open_slicer_ui`），提供 3D 打印盘与 G-code 分层预览器（支持显示 Bricklayers 交错壁面与非平面 Z 轴刀路）以及预设/算法控制；支持通过 `open_in_slicer` 交接至 **OrcaSlicer GUI**（用于接缝/支撑绘制）或 **Bambu Studio**，以及通过 **Bambu Connect** / **局域网（LAN）** 下发打印（`start_print` 必须传入 `user_confirmed=True`）。
 
@@ -61,6 +62,12 @@ vibe-printing spools check .runtime/out/<job>/model.gcode.3mf --ams-slot 1
 
 # 在 OrcaSlicer GUI 中打开已切片的 .gcode.3mf（或模型与预设）以绘制接缝/支撑
 vibe-printing open model.3mf --filament "My PETG - Tuned" --algo scarf_seam
+
+# P1S 视觉自动流量与压力提前校准（生成 -> 打印 -> 分析 -> 预览/应用）
+vibe-printing calibrate generate --filament "My PETG - Tuned" --mode both --bambu-connect
+vibe-printing calibrate analyze .runtime/out/<job>/<cal>.gcode.3mf --image plate_photo.jpg
+vibe-printing calibrate apply --preset "My PETG - Tuned" --flow-ratio 0.96 --pa 0.032 --dry-run
+vibe-printing calibrate apply --preset "My PETG - Tuned" --flow-ratio 0.96 --pa 0.032 --spool-id polymaker-petg-blue-01 --yes
 ```
 
 ## 切片 UI 开发
@@ -77,5 +84,6 @@ Antigravity MCP 应用前端源码位于 `ui/`，通过 `npm --prefix ui run bui
 * `VIBE_PRINTING_PRESETS_DIR` — 覆盖预设目录路径
 * `VIBE_PRINTING_INVENTORY_PATH` — 覆盖 `inventory/spools.json` 文件路径
 * `SPOOLMAN_URL` — 可选的 Spoolman 服务基础 URL（例如 `http://localhost:7912`），用于按需执行拉取/推送同步
+* `VIBE_PRINTING_CAMERA_URL` — 可选的 HTTP(S) 静态快照或 MJPEG 摄像头流 URL，用于视觉自动校准
 * `VIBE_PRINTING_DATADIR` — 传递给 OrcaSlicer 的隔离 `--datadir` 目录路径
 * `BAMBU_PRINTER_IP`、`BAMBU_PRINTER_SERIAL`、`BAMBU_ACCESS_CODE` — 可选的局域网状态查询、AMS 读取与直连打印凭证

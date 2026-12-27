@@ -963,11 +963,21 @@ def update_spool(
         if notes is not None:
             spool["notes"] = notes
         if calibration is not None:
-            cal = spool.setdefault("calibration", {"by_nozzle": {}})
-            if "by_nozzle" in calibration and isinstance(calibration["by_nozzle"], dict):
-                cal.setdefault("by_nozzle", {}).update(calibration["by_nozzle"])
-            else:
-                cal.update(calibration)
+            if not isinstance(spool.get("calibration"), dict):
+                spool["calibration"] = {"by_nozzle": {}}
+            cal = spool["calibration"]
+            for k, v in calibration.items():
+                if k == "by_nozzle" and isinstance(v, dict):
+                    if not isinstance(cal.get("by_nozzle"), dict):
+                        cal["by_nozzle"] = {}
+                    by_nozzle = cal["by_nozzle"]
+                    for nozzle_key, entry in v.items():
+                        if isinstance(entry, dict) and isinstance(by_nozzle.get(nozzle_key), dict):
+                            by_nozzle[nozzle_key].update(copy.deepcopy(entry))
+                        else:
+                            by_nozzle[nozzle_key] = copy.deepcopy(entry)
+                else:
+                    cal[k] = copy.deepcopy(v)
 
         # Scale weigh-in or direct remaining_g update
         if gross_weight_g is not None:
