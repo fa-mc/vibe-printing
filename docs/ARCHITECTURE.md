@@ -181,7 +181,7 @@ Once the Sensor HAL is live, additional calibration recipes plug into the exact 
 
 ### Phase 3 — Extensible Driver & Sensor HAL
 * Refactor [`bambu_lan.py`](../src/vibe_printing/bambu_lan.py) behind the `PrinterDriver` protocol (`BambuLanDriver` supporting P1S, X1 series RTSP/LAN, and A1 series).
-* Introduce `SensorRegistry` + reference HTTP/MQTT/Serial `SensorAdapter` SDK (with an example ESP32 firmware sketch for grazing LED + chamber RH/temp + optional sensor telemetry).
+* Introduce `SensorRegistry` + reference HTTP/MQTT/Serial `SensorAdapter` SDK (see [`docs/VIBE_EYE_SENSOR_POD.md`](VIBE_EYE_SENSOR_POD.md) for the universal Pi Zero 2 WH / IMX708 & ESP32-S3 reference pod BOM, wiring, and `/v1/*` API).
 * Add calibration recipes consuming `height_profile`, `extrusion_pressure`, `filament_diameter`, and `filament_moisture` capabilities.
 
 ### Phase 4 — Print Ledger, Maintenance & Smart Recovery
