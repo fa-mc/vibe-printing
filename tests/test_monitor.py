@@ -811,9 +811,172 @@ def test_mcp_server_registers_monitor_tools_and_enforces_stop_guardrail() -> Non
         "start_print_monitor",
         "monitor_check",
         "record_monitor_verdict",
+        "acknowledge_monitor_issue",
         "stop_print_monitor",
     ):
         assert expected in names
 
     with pytest.raises(PermissionError, match="Confirm with the user"):
         server.stop_print(user_confirmed=False)
+
+
+def test_monitor_finishing_phase_acknowledge_issue_and_telemetry_reuse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = _settings(tmp_path)
+    live_state: dict[str, Any] = {
+        "state": "RUNNING",
+        "stg_cur": 0,
+        "stage_name": "printing",
+        "is_actively_printing": True,
+        "is_prep": False,
+        "is_filament_swap": False,
+        "pause_kind": None,
+        "job": "flange",
+        "progress_percent": 15,
+        "remaining_minutes": 100,
+        "layer_num": 5,
+        "total_layer_num": 50,
+        "layer": "5/50",
+        "nozzle_temp": 250.0,
+        "nozzle_target": 250.0,
+        "bed_temp": 80.0,
+        "bed_target": 80.0,
+        "fans_commanded_pct": {"part": 47, "aux": 0, "chamber": 73},
+        "chamber_light": "on",
+        "print_error": 0,
+        "hms_errors": [],
+        "hms_codes": [],
+        "ts": time.time(),
+    }
+    telemetry_calls = 0
+
+    def fake_telemetry(_s):
+        nonlocal telemetry_calls
+        telemetry_calls += 1
+        return dict(live_state)
+
+    monkeypatch.setattr(bambu_lan, "get_monitor_telemetry", fake_telemetry)
+    monkeypatch.setattr(
+        bambu_cam,
+        "capture_to_files",
+        lambda _s, out_dir, prefix="snap", count=1, **kw: [
+            {"path": str((out_dir / f"{prefix}.jpg").resolve()), "bytes": len(MINIMAL_JPEG), "captured_at": time.time()}
+            for _ in [out_dir.mkdir(parents=True, exist_ok=True), (out_dir / f"{prefix}.jpg").write_bytes(MINIMAL_JPEG)][:1]
+        ],
+    )
+    monkeypatch.setattr(monitor, "DEBOUNCE_WINDOW_S", 0.0)
+
+    monitor.start_monitor(
+        s,
+        auto_pause=True,
+        light_policy="manual",
+        known_issues=["  ", "Known corner seam"],
+        session_id="s_fin",
+    )
+    chk = monitor.monitor_check(s, session_id="s_fin", force_vision=True)
+    assert chk["decision"] == "inspect_tier2"
+    assert "Known corner seam" in chk["inspector_context"]
+
+    # record_verdict within 60s should reuse the fresh telemetry snapshot (no extra MQTT call).
+    calls_before_verdict = telemetry_calls
+    v1 = monitor.record_verdict(
+        s, verdict="fail_moderate", confidence=0.85, tier=2, failure_modes=["surface_roughness"], session_id="s_fin"
+    )
+    assert telemetry_calls == calls_before_verdict
+    assert v1["phase"] == "SUSPECT"
+    assert v1["suspect_strikes"] == 1
+
+    # Reject empty/whitespace note; clear_strikes=False must preserve SUSPECT phase & strikes.
+    with pytest.raises(ValueError, match="non-empty"):
+        monitor.acknowledge_issue(s, "   ", session_id="s_fin")
+    ack_keep = monitor.acknowledge_issue(s, "Minor edge fuzz", session_id="s_fin", clear_strikes=False)
+    assert ack_keep["phase"] == "SUSPECT"
+    assert ack_keep["suspect_strikes"] == 1
+
+    # Acknowledge with clear_strikes=True -> clears strikes, exits SUSPECT, injects into future inspector_context!
+    ack = monitor.acknowledge_issue(s, "Approved front-edge L1 ripple between slots", session_id="s_fin")
+    assert ack["suspect_strikes"] == 0
+    assert ack["phase"] == "CRUISE"
+    assert "Approved front-edge L1 ripple between slots" in ack["known_issues"]
+
+    chk_after_ack = monitor.monitor_check(s, session_id="s_fin", force_vision=True)
+    assert "Approved front-edge L1 ripple between slots" in chk_after_ack["inspector_context"]
+
+    # Stale telemetry cache (> TELEMETRY_REUSE_WINDOW_S) forces a fresh MQTT fetch in record_verdict.
+    sdir, st, _ = monitor._load_session(s, "s_fin")
+    st["last_telemetry_ts"] = time.time() - (monitor.TELEMETRY_REUSE_WINDOW_S + 5.0)
+    monitor._save_state(sdir, st)
+    calls_before_stale = telemetry_calls
+    monitor.record_verdict(s, verdict="ok", confidence=0.95, tier=2, session_id="s_fin")
+    assert telemetry_calls == calls_before_stale + 1
+
+    # Layer-1 acknowledge_issue must return FIRST_LAYER (not EARLY_STABILIZATION).
+    live_state.update({"layer_num": 1, "layer": "1/50"})
+    monitor.monitor_check(s, session_id="s_fin", force_vision=True)
+    monitor.record_verdict(s, verdict="suspect", confidence=0.7, tier=2, session_id="s_fin")
+    ack_l1 = monitor.acknowledge_issue(s, "Minor L1 skirt wisp", session_id="s_fin", clear_strikes=True)
+    assert ack_l1["phase"] == "FIRST_LAYER"
+
+    # End G-code fallback branch (prog >= 98 & nozzle off even if layer_num < total_layers) -> FINISHING!
+    live_state.update({
+        "stg_cur": 255,
+        "stage_name": "idle",
+        "is_actively_printing": False,
+        "layer_num": 49,
+        "layer": "49/50",
+        "progress_percent": 99,
+        "remaining_minutes": 0,
+        "nozzle_target": 0.0,
+        "bed_target": 0.0,
+    })
+    chk_fin = monitor.monitor_check(s, session_id="s_fin")
+    assert chk_fin["decision"] == "sleep"
+    assert chk_fin["phase"] == "FINISHING"
+    assert "End G-code" in chk_fin["reason"]
+
+    # FINISHING stays sticky even if firmware resets layer_num=0 and progress=0 before FINISH.
+    live_state.update({"layer_num": 0, "progress_percent": 0})
+    chk_fin_sticky = monitor.monitor_check(s, session_id="s_fin")
+    assert chk_fin_sticky["phase"] == "FINISHING"
+
+
+def test_critical_layer_clustering_and_cv_delta_layer_relaxation(tmp_path: Path) -> None:
+    # Overhang clusters within gap=5 coalesce into one checkpoint without chaining infinitely.
+    assert monitor_profile._cluster_critical_layers([15, 21, 56, 59, 61, 81]) == [15, 21, 56, 81]
+    assert monitor_profile._cluster_critical_layers([15, 21, 56, 59, 62, 81]) == [15, 21, 56, 62, 81]
+
+    if not monitor_cv.HAS_CV:
+        return
+    import numpy as np
+    from PIL import Image
+
+    # Smooth structural shift (gradual Z growth, zero edge surge) with norm_mad in [0.50, 0.70):
+    # must trigger triage at delta_layers=2, and stay below relaxed threshold at delta_layers=30.
+    base = np.full((720, 1280, 3), 100, dtype=np.uint8)
+    base[420:670, 100:1180] = 160
+    shifted = np.full((720, 1280, 3), 100, dtype=np.uint8)
+    shifted[350:600, 100:1180] = 160  # smooth vertical shift with norm_mad in [0.50, 0.66)
+
+    p_prev = tmp_path / "prev.jpg"
+    p_cur = tmp_path / "cur.jpg"
+    Image.fromarray(base).save(p_prev)
+    Image.fromarray(shifted).save(p_cur)
+
+    res_short = monitor_cv.analyze_frame(p_cur, prev_clean_path=p_prev, delta_layers=2)
+    res_long = monitor_cv.analyze_frame(p_cur, prev_clean_path=p_prev, delta_layers=30)
+    assert res_short["norm_mad"] == res_long["norm_mad"]
+    assert 0.50 <= res_short["norm_mad"] < 0.70
+    assert res_short["trigger_triage"] is True
+    assert res_long["trigger_triage"] is False
+    assert res_long["anomaly_score"] < res_short["anomaly_score"]
+
+    # High-frequency spaghetti noise must STILL trigger triage even at delta_layers=30 (edge_thresh stays strict).
+    rng = np.random.default_rng(7)
+    spaghetti = base.copy()
+    spaghetti[300:600, 250:1000] = rng.integers(20, 240, size=(300, 750, 3), dtype=np.uint8)
+    p_spag = tmp_path / "spaghetti.jpg"
+    Image.fromarray(spaghetti).save(p_spag)
+    res_spag = monitor_cv.analyze_frame(p_spag, prev_clean_path=p_prev, delta_layers=30)
+    assert res_spag["trigger_triage"] is True
+    assert any(r.startswith("edge_surge:") for r in res_spag["reasons"])

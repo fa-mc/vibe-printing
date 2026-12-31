@@ -14,6 +14,7 @@ VALID_LIGHT_POLICIES = {"keep_on", "flash_and_restore", "manual"}
 VALID_VERDICTS = {"ok", "occluded", "warn", "suspect", "fail_moderate", "fail_critical"}
 
 DEBOUNCE_WINDOW_S = 10.0
+TELEMETRY_REUSE_WINDOW_S = 60.0
 FLASH_AE_SETTLE_S = 2.5
 MAX_ROUTINE_FRAMES_KEPT = 10
 POST_RESUME_COOLDOWN_LAYERS = 3
@@ -135,7 +136,7 @@ def _compute_next_delay(plan: dict[str, Any], state: dict[str, Any], telemetry: 
     rem_min = telemetry.get("remaining_minutes")
     rem_s = float(rem_min) * 60.0 if rem_min is not None and rem_min > 0 else None
 
-    if phase == "PRE_PRINT":
+    if phase in ("PRE_PRINT", "FINISHING"):
         return int(cad["prep_poll_s"])
     if phase == "FIRST_LAYER":
         return int(cad["first_layer_interval_s"])
@@ -392,6 +393,7 @@ def start_monitor(
     light_policy: str = "keep_on",
     session_id: str | None = None,
     notes: str | None = None,
+    known_issues: list[str] | None = None,
     spool_id: str | None = None,
     ams_slot: int | None = None,
     ams_unit: int = 1,
@@ -553,6 +555,8 @@ def start_monitor(
         "inventory_deducted": False,
         "inventory_deduction": None,
         "last_check_ts": 0.0,
+        "last_telemetry_ts": now,
+        "last_telemetry": telemetry,
         "last_vision_ts": 0.0,
         "last_next_check_s": int(plan["cadence"]["prep_poll_s"]),
         "clean_streak": 0,
@@ -570,6 +574,7 @@ def start_monitor(
         "checks_count": 0,
         "vision_calls": {"tier2": 0, "tier3": 0},
         "warnings": list(preflight_warnings),
+        "known_issues": [str(x).strip() for x in (known_issues or []) if str(x).strip()],
         "history": [],
     }
     next_s = _compute_next_delay(plan, state, telemetry)
@@ -652,6 +657,8 @@ def monitor_check(
 
     telemetry = bambu_lan.get_monitor_telemetry(settings)
     state["last_check_ts"] = now
+    state["last_telemetry_ts"] = now
+    state["last_telemetry"] = telemetry
     state["checks_count"] = int(state.get("checks_count", 0)) + 1
     _update_tracking_from_telemetry(settings, state, telemetry)
 
@@ -750,6 +757,7 @@ def monitor_check(
         state["was_paused"] = False
         state["paused_by_monitor"] = False
         state["prev_clean_path"] = None
+        state["prev_clean_layer"] = None
         state["suspect_strikes"] = 0
         state["post_resume_cooldown_until_layer"] = layer_num + POST_RESUME_COOLDOWN_LAYERS
 
@@ -768,11 +776,36 @@ def monitor_check(
         }
 
     if not telemetry.get("is_actively_printing"):
-        state["phase"] = "PRE_PRINT"
+        total_layers = int(telemetry.get("total_layer_num") or plan["profile"].get("total_layers") or 0)
+        prog_pct = int(telemetry.get("progress_percent") or 0)
+        n_tgt = telemetry.get("nozzle_target")
+        try:
+            nozzle_off = n_tgt is None or float(n_tgt) == 0.0
+        except (TypeError, ValueError):
+            nozzle_off = True
+        is_finishing = bool(
+            state.get("phase") == "FINISHING"
+            or (
+                state.get("saw_active_printing")
+                and ((total_layers > 0 and layer_num >= total_layers) or (prog_pct >= 98 and nozzle_off))
+            )
+        )
         delay = int(plan["cadence"]["prep_poll_s"])
         state["last_next_check_s"] = delay
+        if is_finishing:
+            state["phase"] = "FINISHING"
+            _save_state(sdir, state)
+            return {
+                "session_id": state["session_id"],
+                "decision": "sleep",
+                "phase": "FINISHING",
+                "next_check_s": delay,
+                "reason": f"End G-code / finishing routine active ({telemetry['stage_name']}, layer={layer_num}); waiting for FINISH.",
+                "telemetry": compact_t,
+            }
+        state["phase"] = "PRE_PRINT"
         # Capture 1 empty-bed baseline once prep reaches hotend heat / nozzle clean if not yet captured.
-        if not state.get("baseline_path") and telemetry.get("stg_cur") in {7, 8, 14}:
+        if not state.get("baseline_path") and not state.get("saw_active_printing") and telemetry.get("stg_cur") in {7, 8, 14}:
             try:
                 saved, _ = _capture_with_light_policy(settings, sdir, state, plan, telemetry, prefix="baseline", count=1)
                 base_dst = sdir / "baseline.jpg"
@@ -897,11 +930,14 @@ def monitor_check(
             "telemetry": compact_t,
         }
 
+    prev_clean_layer = state.get("prev_clean_layer")
+    delta_layers = max(0, layer_num - int(prev_clean_layer)) if prev_clean_layer is not None else None
     cv_signals = monitor_cv.analyze_frame(
         current_frame,
         prev_clean_path=state.get("prev_clean_path"),
         roi_config_path=_roi_config_path(settings),
         dark_filament=bool(plan.get("dark_filament")),
+        delta_layers=delta_layers,
     )
 
     if cv_signals.get("dark_frame") and not force_vision:
@@ -999,8 +1035,14 @@ def monitor_check(
     state["last_next_check_s"] = _compute_next_delay(plan, state, telemetry)
     _save_state(sdir, state)
 
+    known = [str(x) for x in (state.get("known_issues") or []) if str(x).strip()]
+    known_clause = (
+        f" User-approved known cosmetic issues (do NOT flag unless worsening): {'; '.join(known)}."
+        if known
+        else ""
+    )
     inspector_context = (
-        f"{plan['vision_brief']} "
+        f"{plan['vision_brief']}{known_clause} "
         f"Current state: Layer {telemetry['layer']} ({state['phase']}), "
         f"Nozzle {telemetry['nozzle_temp']}/{telemetry['nozzle_target']}C, "
         f"Bed {telemetry['bed_temp']}/{telemetry['bed_target']}C, "
@@ -1046,7 +1088,14 @@ def record_verdict(
     tier_key = f"tier{tier}"
     state["vision_calls"][tier_key] = int(state["vision_calls"].get(tier_key, 0)) + 1
 
-    telemetry = bambu_lan.get_monitor_telemetry(settings)
+    cached_t = state.get("last_telemetry")
+    cached_ts = float(state.get("last_telemetry_ts") or 0.0)
+    if isinstance(cached_t, dict) and cached_ts > 0.0 and (now - cached_ts) <= TELEMETRY_REUSE_WINDOW_S:
+        telemetry = cached_t
+    else:
+        telemetry = bambu_lan.get_monitor_telemetry(settings)
+        state["last_telemetry"] = telemetry
+        state["last_telemetry_ts"] = now
     layer_num = int(telemetry.get("layer_num") or state.get("latest_layer_inspected") or 0)
     in_cooldown = layer_num <= int(state.get("post_resume_cooldown_until_layer") or 0)
 
@@ -1199,6 +1248,50 @@ def _flag_evidence(sdir: Path, state: dict[str, Any]) -> None:
                     dst.write_bytes(src.read_bytes())
                 except OSError:
                     pass
+
+
+def acknowledge_issue(
+    settings: Settings,
+    note: str,
+    *,
+    session_id: str | None = None,
+    clear_strikes: bool = True,
+) -> dict[str, Any]:
+    """Record a user-approved cosmetic defect so future vision checks don't re-flag it unless worsening."""
+    cleaned = note.strip()
+    if not cleaned:
+        raise ValueError("note must be a non-empty description of the approved cosmetic issue.")
+    sdir, state, plan = _load_session(settings, session_id)
+    known = list(state.get("known_issues") or [])
+    if cleaned not in known:
+        known.append(cleaned)
+    state["known_issues"] = known
+
+    if clear_strikes:
+        state["suspect_strikes"] = 0
+        if state.get("phase") == "SUSPECT":
+            obj_start = int(state.get("active_object_first_layer") or 1)
+            cur_layer = int(state.get("latest_layer_inspected") or state.get("last_layer_num") or 1)
+            layers_into_obj = cur_layer - obj_start + 1
+            if layers_into_obj <= 1:
+                state["phase"] = "FIRST_LAYER"
+            elif layers_into_obj <= int(plan["cadence"]["early_stabilization_end_layer"]):
+                state["phase"] = "EARLY_STABILIZATION"
+            else:
+                state["phase"] = "CRUISE"
+        if state.get("latest_frame_path") and Path(state["latest_frame_path"]).is_file():
+            prev_dst = sdir / "prev_clean.jpg"
+            prev_dst.write_bytes(Path(state["latest_frame_path"]).read_bytes())
+            state["prev_clean_path"] = str(prev_dst.resolve())
+            state["prev_clean_layer"] = int(state.get("latest_layer_inspected") or state.get("last_layer_num") or 0)
+
+    _save_state(sdir, state)
+    return {
+        "session_id": state["session_id"],
+        "phase": state["phase"],
+        "suspect_strikes": state["suspect_strikes"],
+        "known_issues": state["known_issues"],
+    }
 
 
 def mark_paused_by_monitor(settings: Settings, session_id: str | None = None) -> None:

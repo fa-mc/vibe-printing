@@ -71,6 +71,7 @@ def analyze_frame(
     prev_clean_path: Path | str | None = None,
     roi_config_path: Path | None = None,
     dark_filament: bool = False,
+    delta_layers: int | None = None,
 ) -> dict[str, Any]:
     """Run cheap deterministic frame sanity + prev_clean-relative structural/edge delta.
 
@@ -158,6 +159,10 @@ def analyze_frame(
     edge_surge = max(0.0, (cur_edge - prev_edge) / prev_edge)
 
     mad_thresh = 0.42 if dark_filament else 0.50
+    if delta_layers is not None and delta_layers > 10:
+        # Relax structural delta modestly for gradual Z growth across many layers;
+        # edge_thresh stays strict so spaghetti / loose debris always triggers immediately.
+        mad_thresh = min(0.70, mad_thresh + 0.008 * min(delta_layers - 10, 25))
     edge_thresh = 0.28 if dark_filament else 0.35
 
     mad_score = min(1.0, norm_mad / (mad_thresh * 1.6))

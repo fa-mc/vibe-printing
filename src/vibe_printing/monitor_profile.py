@@ -34,7 +34,7 @@ _BRIM_FEATURES = {"brim"}
 
 # Minimum extruded length (mm) of overhang/bridge/support-interface on a layer to count as critical.
 CRITICAL_FEATURE_MIN_LENGTH_MM = 15.0
-CRITICAL_CLUSTER_GAP_LAYERS = 2
+CRITICAL_CLUSTER_GAP_LAYERS = 5
 
 
 def _clamp(val: float, lo: float, hi: float) -> float:
@@ -432,7 +432,7 @@ def _analyze_gcode(gcode: str, prediction_s: float) -> dict[str, Any]:
 
 
 def _cluster_critical_layers(raw_layers: list[int], gap: int = CRITICAL_CLUSTER_GAP_LAYERS) -> list[int]:
-    """Merge adjacent/clustered layers within ±gap, keeping onset (+1 offset if inside cluster) cleanly."""
+    """Merge clustered critical layers within gap layers of the cluster's onset layer."""
     if not raw_layers:
         return []
     ordered = sorted(set(raw_layers))
