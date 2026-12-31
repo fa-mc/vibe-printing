@@ -5,6 +5,7 @@ from __future__ import annotations
 import ftplib
 import itertools
 import json
+import socket
 import ssl
 import threading
 import time
@@ -62,7 +63,17 @@ USER_PAUSE_STAGES = {16}
 ERROR_PAUSE_STAGES = {6, 17, 20, 21, 23, 26, 27, 28}
 AUTH_CONTROL_HMS = "HMS_0500_0500_0001_0007"
 
+
+class PrintCancelledError(RuntimeError):
+    """Raised when an in-flight start_print / FTPS / MQTT operation is cooperatively cancelled."""
+
+
+def _check_cancelled(cancel_event: threading.Event | None, stage: str) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise PrintCancelledError(f"start_print cancelled during {stage}")
+
 _HMS_CACHE: dict[str, str] | None = None
+_HMS_CACHE_LOCK = threading.Lock()
 _SEQ_COUNTER = itertools.count(1)
 _BRIDGE_LOCK = threading.Lock()
 _BRIDGES: dict[tuple[str, str, str], "PrinterMonitorBridge"] = {}
@@ -160,10 +171,11 @@ def _is_auth_rejection(ack: dict[str, Any] | None, hms_before: set[str], hms_aft
 class PrinterSession:
     """Short-lived MQTT session to a Bambu printer on port 8883."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(self, settings: Settings, *, cancel_event: threading.Event | None = None) -> None:
         _require_printer_settings(settings)
         self.settings = settings
         self.serial = settings.printer_serial
+        self.cancel_event = cancel_event
         self.state: dict = {}
         self._acks: dict[str, dict[str, Any]] = {}
         self._got_full = threading.Event()
@@ -200,13 +212,21 @@ class PrinterSession:
                 self._got_full.set()
 
     def __enter__(self) -> "PrinterSession":
+        _check_cancelled(self.cancel_event, "mqtt_connect")
         self.client.connect(self.settings.printer_ip, 8883, keepalive=30)
         self.client.loop_start()
-        if not self._connected.wait(10):
-            self.close()
-            raise TimeoutError(
-                f"No MQTT response from {self.settings.printer_ip}:8883 (printer off, wrong IP, or LAN blocked?)"
-            )
+        deadline = time.monotonic() + 10.0
+        while not self._connected.is_set():
+            if self.cancel_event is not None and self.cancel_event.is_set():
+                self.close()
+                raise PrintCancelledError("start_print cancelled during mqtt_connect")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                self.close()
+                raise TimeoutError(
+                    f"No MQTT response from {self.settings.printer_ip}:8883 (printer off, wrong IP, or LAN blocked?)"
+                )
+            self._connected.wait(min(0.2, rem))
         if self._connect_error:
             self.close()
             raise PermissionError(
@@ -218,30 +238,63 @@ class PrinterSession:
         self.close()
 
     def close(self) -> None:
-        self.client.loop_stop()
-        self.client.disconnect()
+        try:
+            self.client.disconnect()
+        except Exception:
+            pass
+        try:
+            self.client.loop_stop()
+        except Exception:
+            pass
 
     def publish(self, payload: dict) -> None:
         info = self.client.publish(f"device/{self.serial}/request", json.dumps(payload))
         info.wait_for_publish(5)
 
-    def refresh(self, timeout: float = 10) -> dict:
+    def refresh(self, timeout: float = 10, *, cancel_event: threading.Event | None = None) -> dict:
+        ev = cancel_event or self.cancel_event
+        _check_cancelled(ev, "mqtt_refresh")
         self._got_full.clear()
         self.publish({"pushing": {"sequence_id": _next_sequence_id(), "command": "pushall", "version": 1, "push_target": 1}})
-        if not self._got_full.wait(timeout):
-            raise TimeoutError("Printer connected but sent no status report")
-        time.sleep(0.4)
+        deadline = time.monotonic() + timeout
+        while not self._got_full.is_set():
+            _check_cancelled(ev, "mqtt_refresh")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError("Printer connected but sent no status report")
+            self._got_full.wait(min(0.2, rem))
+        if ev is not None:
+            if ev.wait(0.4):
+                raise PrintCancelledError("start_print cancelled during mqtt_refresh")
+        else:
+            time.sleep(0.4)
         with self._lock:
             return json.loads(json.dumps(self.state))
 
-    def wait_for(self, predicate: Callable[[dict], bool], timeout: float) -> dict:
-        end = time.time() + timeout
-        while time.time() < end:
+    def wait_for(
+        self,
+        predicate: Callable[[dict], bool],
+        timeout: float,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> dict:
+        ev = cancel_event or self.cancel_event
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            _check_cancelled(ev, "mqtt_wait")
             with self._lock:
                 snap = json.loads(json.dumps(self.state))
             if predicate(snap.get("print", {})):
                 return snap
-            time.sleep(0.4)
+            rem = end - time.monotonic()
+            if rem <= 0:
+                break
+            step = min(0.25, rem)
+            if ev is not None:
+                if ev.wait(step):
+                    raise PrintCancelledError("start_print cancelled during mqtt_wait")
+            else:
+                time.sleep(step)
         with self._lock:
             return json.loads(json.dumps(self.state))
 
@@ -257,6 +310,7 @@ class PrinterMonitorBridge:
         self.state: dict[str, Any] = {}
         self._acks: dict[str, dict[str, Any]] = {}
         self._lock = threading.Lock()
+        self._connect_lock = threading.Lock()
         self._connected = threading.Event()
         self._hydrated = threading.Event()
         self._connect_error: str | None = None
@@ -329,33 +383,72 @@ class PrinterMonitorBridge:
         except Exception:
             return False
 
-    def ensure_connected(self, timeout: float = 10.0) -> None:
+    def ensure_connected(
+        self,
+        timeout: float = 10.0,
+        *,
+        cancel_event: threading.Event | None = None,
+    ) -> None:
+        _check_cancelled(cancel_event, "mqtt_bridge_connect")
         self._last_used_ts = time.monotonic()
-        if not self._started:
-            self._started = True
-            self._closed = False
-            self.client.connect(self.settings.printer_ip, 8883, keepalive=30)
-            self.client.loop_start()
-        if not self._connected.wait(timeout):
-            raise TimeoutError(
-                f"No MQTT response from {self.settings.printer_ip}:8883 (printer off, wrong IP, or LAN blocked?)"
-            )
+        with self._connect_lock:
+            if not self._started:
+                self._closed = False
+                try:
+                    self.client.connect(self.settings.printer_ip, 8883, keepalive=30)
+                    self.client.loop_start()
+                except Exception:
+                    try:
+                        self.client.loop_stop()
+                    except Exception:
+                        pass
+                    self._started = False
+                    raise
+                self._started = True
+        deadline = time.monotonic() + timeout
+        while not self._connected.is_set():
+            _check_cancelled(cancel_event, "mqtt_bridge_connect")
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                raise TimeoutError(
+                    f"No MQTT response from {self.settings.printer_ip}:8883 (printer off, wrong IP, or LAN blocked?)"
+                )
+            self._connected.wait(min(0.2, rem))
         if self._connect_error:
             raise PermissionError(
                 f"Printer refused connection ({self._connect_error}). Check access code and LAN/Developer Mode."
             )
 
-    def get_snapshot(self, *, allow_pushall: bool = False, timeout: float = 10.0) -> dict[str, Any]:
-        self.ensure_connected(timeout=timeout)
+    def get_snapshot(
+        self,
+        *,
+        allow_pushall: bool = False,
+        timeout: float = 10.0,
+        cancel_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        self.ensure_connected(timeout=timeout, cancel_event=cancel_event)
         self._last_used_ts = time.monotonic()
         if not self._hydrated.is_set():
             self._maybe_pushall(force=True)
-            if not self._hydrated.wait(timeout):
-                raise TimeoutError("Printer connected over MQTT but sent no full status report")
-            time.sleep(0.3)
+            deadline = time.monotonic() + timeout
+            while not self._hydrated.is_set():
+                _check_cancelled(cancel_event, "mqtt_bridge_hydrate")
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    raise TimeoutError("Printer connected over MQTT but sent no full status report")
+                self._hydrated.wait(min(0.2, rem))
+            if cancel_event is not None:
+                if cancel_event.wait(0.3):
+                    raise PrintCancelledError("start_print cancelled during mqtt_bridge_hydrate")
+            else:
+                time.sleep(0.3)
         elif allow_pushall:
             if self._maybe_pushall(force=False):
-                time.sleep(0.4)
+                if cancel_event is not None:
+                    if cancel_event.wait(0.4):
+                        raise PrintCancelledError("start_print cancelled during mqtt_bridge_pushall")
+                else:
+                    time.sleep(0.4)
         with self._lock:
             return json.loads(json.dumps(self.state))
 
@@ -432,11 +525,11 @@ class PrinterMonitorBridge:
     def close(self) -> None:
         self._closed = True
         try:
-            self.client.loop_stop()
+            self.client.disconnect()
         except Exception:
             pass
         try:
-            self.client.disconnect()
+            self.client.loop_stop()
         except Exception:
             pass
 
@@ -467,24 +560,30 @@ def close_monitor_bridges() -> None:
 
 def _hms_text(code: str, settings: Settings) -> str:
     global _HMS_CACHE
-    if _HMS_CACHE is None:
-        _HMS_CACHE = {}
-        for d in settings.hms_dirs():
-            for f in sorted(d.glob("hms_en_*.json")) if d.is_dir() else []:
-                try:
-                    data = json.loads(f.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError):
-                    continue
-                stack = [data]
-                while stack:
-                    obj = stack.pop()
-                    if isinstance(obj, dict):
-                        if "ecode" in obj and "intro" in obj:
-                            _HMS_CACHE.setdefault(str(obj["ecode"]).upper(), obj["intro"])
-                        stack.extend(obj.values())
-                    elif isinstance(obj, list):
-                        stack.extend(obj)
-    return _HMS_CACHE.get(code.replace("_", "").upper(), "")
+    cache = _HMS_CACHE
+    if cache is None:
+        with _HMS_CACHE_LOCK:
+            cache = _HMS_CACHE
+            if cache is None:
+                built: dict[str, str] = {}
+                for d in settings.hms_dirs():
+                    for f in sorted(d.glob("hms_en_*.json")) if d.is_dir() else []:
+                        try:
+                            data = json.loads(f.read_text(encoding="utf-8"))
+                        except (OSError, json.JSONDecodeError):
+                            continue
+                        stack = [data]
+                        while stack:
+                            obj = stack.pop()
+                            if isinstance(obj, dict):
+                                if "ecode" in obj and "intro" in obj:
+                                    built.setdefault(str(obj["ecode"]).upper(), obj["intro"])
+                                stack.extend(obj.values())
+                            elif isinstance(obj, list):
+                                stack.extend(obj)
+                _HMS_CACHE = built
+                cache = built
+    return cache.get(code.replace("_", "").upper(), "")
 
 
 def decode_hms(hms: list[dict], settings: Settings) -> list[dict]:
@@ -724,11 +823,16 @@ def summarize_monitor_telemetry(state: dict[str, Any], settings: Settings) -> di
     }
 
 
-def get_state(settings: Settings, *, use_bridge: bool = True) -> dict:
+def get_state(
+    settings: Settings,
+    *,
+    use_bridge: bool = True,
+    cancel_event: threading.Event | None = None,
+) -> dict:
     if use_bridge:
-        return get_monitor_bridge(settings).get_snapshot()
-    with PrinterSession(settings) as session:
-        return session.refresh()
+        return get_monitor_bridge(settings).get_snapshot(cancel_event=cancel_event)
+    with PrinterSession(settings, cancel_event=cancel_event) as session:
+        return session.refresh(cancel_event=cancel_event)
 
 
 def get_monitor_telemetry(settings: Settings) -> dict[str, Any]:
@@ -760,28 +864,121 @@ class _ImplicitFTPS(ftplib.FTP_TLS):
             conn = self.context.wrap_socket(conn, server_hostname=self.host, session=self.sock.session)
         return conn, size
 
-    def storbinary_noshutdown(self, cmd, fp, blocksize=65536):
+    def storbinary_noshutdown(
+        self,
+        cmd,
+        fp,
+        blocksize=65536,
+        *,
+        cancel_event: threading.Event | None = None,
+    ):
+        _check_cancelled(cancel_event, "ftps_init")
         self.voidcmd("TYPE I")
         with self.transfercmd(cmd) as conn:
+            if cancel_event is not None and hasattr(conn, "settimeout"):
+                try:
+                    conn.settimeout(2.0)
+                except OSError:
+                    pass
             while buf := fp.read(blocksize):
-                conn.sendall(buf)
+                _check_cancelled(cancel_event, "ftps_upload")
+                if cancel_event is not None and hasattr(conn, "send"):
+                    view = memoryview(buf)
+                    sent_total = 0
+                    stall_deadline = time.monotonic() + 30.0
+                    while sent_total < len(view):
+                        _check_cancelled(cancel_event, "ftps_upload")
+                        try:
+                            n = conn.send(view[sent_total:])
+                            if n == 0:
+                                raise ConnectionResetError("FTPS data connection closed during upload")
+                            sent_total += n
+                            stall_deadline = time.monotonic() + 30.0
+                        except (TimeoutError, socket.timeout):
+                            _check_cancelled(cancel_event, "ftps_upload")
+                            if time.monotonic() >= stall_deadline:
+                                raise
+                else:
+                    conn.sendall(buf)
+        _check_cancelled(cancel_event, "ftps_finalize")
         return self.voidresp()
 
 
-def upload(settings: Settings, local_file: str, remote_name: str) -> None:
+def upload(
+    settings: Settings,
+    local_file: str,
+    remote_name: str,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> None:
     _require_printer_settings(settings)
+    _check_cancelled(cancel_event, "ftps_connect")
     ftp = _ImplicitFTPS(context=_tls_context(), timeout=30)
     ftp.connect(settings.printer_ip, 990)
     try:
+        _check_cancelled(cancel_event, "ftps_login")
         ftp.login("bblp", settings.access_code)
         ftp.prot_p()
         with open(local_file, "rb") as fh:
-            ftp.storbinary_noshutdown(f"STOR {remote_name}", fh)
+            ftp.storbinary_noshutdown(f"STOR {remote_name}", fh, cancel_event=cancel_event)
     finally:
+        if cancel_event is not None and cancel_event.is_set():
+            try:
+                ftp.close()
+            except Exception:
+                pass
+        else:
+            try:
+                ftp.quit()
+            except Exception:
+                ftp.close()
+
+
+def _abort_dispatched_print(session: PrinterSession, *, watch_s: float = 9.0) -> bool:
+    """Best-effort emergency MQTT stop when start_print is cancelled right after project_file dispatch.
+
+    Returns True if the printer was observed transitioning out of ACTIVE_STATES into TERMINAL_STATES.
+    """
+    def _send_stop() -> bool:
         try:
-            ftp.quit()
+            session.publish({"print": {"sequence_id": _next_sequence_id(), "command": "stop", "param": ""}})
+            return True
         except Exception:
-            ftp.close()
+            return False
+
+    with session._lock:
+        initial_state = str(session.state.get("print", {}).get("gcode_state", "")).upper()
+    saw_active = initial_state in ACTIVE_STATES
+    sent_stop_while_active = saw_active
+
+    if not _send_stop():
+        return False
+
+    # P1S firmware can take several seconds to unpack .gcode.3mf before entering PREPARE.
+    # Watch across the unzip window, send stop immediately upon first ACTIVE transition if
+    # the initial stop went out while IDLE, and periodically re-send stop while in ACTIVE_STATES.
+    deadline = time.monotonic() + watch_s
+    last_stop_ts = time.monotonic()
+    retries = 0
+    while time.monotonic() < deadline:
+        with session._lock:
+            state_name = str(session.state.get("print", {}).get("gcode_state", "")).upper()
+        if state_name in ACTIVE_STATES:
+            saw_active = True
+            now = time.monotonic()
+            if (not sent_stop_while_active) or (retries < 4 and (now - last_stop_ts) >= 1.5):
+                sent_stop_while_active = True
+                retries += 1
+                last_stop_ts = now
+                if not _send_stop():
+                    return False
+                deadline = max(deadline, now + 2.5)
+        elif saw_active and state_name in TERMINAL_STATES:
+            return True
+        time.sleep(0.2)
+    with session._lock:
+        final_state = str(session.state.get("print", {}).get("gcode_state", "")).upper()
+    return saw_active and final_state in TERMINAL_STATES
 
 
 def start_print(
@@ -790,9 +987,15 @@ def start_print(
     tray_index: int,
     bed_leveling: bool = True,
     timelapse: bool = False,
+    *,
+    cancel_event: threading.Event | None = None,
+    stop_on_cancel_after_dispatch: bool = True,
 ) -> dict:
+    _check_cancelled(cancel_event, "pre_upload")
     name = Path(sliced_file).name
-    upload(settings, sliced_file, name)
+    upload(settings, sliced_file, name, cancel_event=cancel_event)
+    _check_cancelled(cancel_event, "post_upload_pre_mqtt")
+
     url = f"file:///sdcard/{name}" if settings.print_url_style == "sdcard" else f"ftp://{name}"
     use_ams = tray_index != 254
     payload = {
@@ -818,13 +1021,35 @@ def start_print(
             "ams_mapping": [tray_index] if use_ams else [],
         }
     }
-    with PrinterSession(settings) as session:
-        session.refresh()
+    with PrinterSession(settings, cancel_event=cancel_event) as session:
+        pre_state = session.refresh(cancel_event=cancel_event)
+        pre_gcode_state = str(pre_state.get("print", {}).get("gcode_state", "")).upper()
+        if pre_gcode_state in ACTIVE_STATES:
+            pre_job = pre_state.get("print", {}).get("subtask_name", "")
+            raise RuntimeError(
+                f"Printer became {pre_gcode_state} (job {pre_job!r}) during upload; refusing to dispatch or disturb active print."
+            )
+        _check_cancelled(cancel_event, "pre_dispatch")
+        dispatched = True
         session.publish(payload)
-        snap = session.wait_for(
-            lambda p: p.get("gcode_state") in ACTIVE_STATES or p.get("print_error", 0) not in (0, None),
-            timeout=45,
-        )
+        try:
+            snap = session.wait_for(
+                lambda p: p.get("gcode_state") in ACTIVE_STATES or p.get("print_error", 0) not in (0, None),
+                timeout=45,
+                cancel_event=cancel_event,
+            )
+        except PrintCancelledError:
+            if dispatched and stop_on_cancel_after_dispatch:
+                confirmed = _abort_dispatched_print(session)
+                detail = (
+                    "confirmed stopped"
+                    if confirmed
+                    else "unconfirmed — call printer_status immediately to verify"
+                )
+                raise PrintCancelledError(
+                    f"start_print cancelled right after MQTT dispatch; sent emergency stop to printer ({detail})."
+                ) from None
+            raise
     return summarize_status(snap, settings)
 
 

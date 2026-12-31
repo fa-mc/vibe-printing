@@ -4,6 +4,10 @@
 - You own the code in this repository and are responsible for **quality control, CI, and merge decisions**.
 - Once changes pass all verification gates (tests, build checks, and independent review for non-trivial changes), **commit, merge, and push** directly rather than leaving verified work uncommitted—unless an action is destructive (e.g., force-pushing, rewriting shared history, or deleting user data) or product intent is genuinely ambiguous. This autonomy applies to repository code and git operations only and never waives hardware or print safety gates (such as `user_confirmed=True` on `start_print`/`stop_print`).
 
+## Printer & Start/Stop Safety Guardrails
+- Always confirm explicitly with the user and pass `user_confirmed=True` before calling `start_print` or `stop_print`, and never auto-call `resume_print`.
+- **Cancelled/interrupted `start_print` or user "stop" guardrail:** Whenever an in-flight `start_print` call is canceled/interrupted (e.g., returns `"Tool execution was canceled"`, times out, or disconnects) or the user says `"stop"`, **always call `printer_status` immediately before claiming nothing started**, and immediately offer/call `stop_print` (with `user_confirmed=True` once the user says stop/confirms) if `is_actively_printing` or `is_prep` is true.
+
 ## Quality Control Gates
 1. **Tests & Verification:**
    - Run `pytest` (`.venv/Scripts/pytest` on Windows or `.venv/bin/pytest` on POSIX) before committing any code, test, or configuration change.

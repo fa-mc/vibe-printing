@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import slicer
+from . import slicer, threemf
 from .config import Settings
 
 
@@ -114,6 +114,7 @@ def open_in_slicer(
     advisory_mode: str = "suggest",
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
     dry_run: bool = False,
 ) -> GuiLaunchResult:
     """Open a sliced .gcode.3mf or CAD model in OrcaSlicer GUI (primary) or Bambu Studio.
@@ -124,15 +125,17 @@ def open_in_slicer(
     or support painting.
     """
     chosen = (engine or settings.default_engine or "orca").lower()
+    if copies is not None:
+        copies = threemf.validate_copies(copies)
     notes: list[str] = []
     prepared_from: str | None = None
 
     if file_path:
         target = _resolve_existing_file(settings, file_path)
-        if include_bodies is not None or exclude_bodies is not None:
+        if include_bodies is not None or exclude_bodies is not None or (copies is not None and copies > 1):
             notes.append(
-                "include_bodies/exclude_bodies are ignored when opening file_path directly without pre-slicing; "
-                "pass model_path with filament (or manifest) and prepare=True to filter bodies."
+                "include_bodies/exclude_bodies/copies are ignored when opening file_path directly without pre-slicing; "
+                "pass model_path with filament (or manifest) and prepare=True to filter or duplicate copies."
             )
     elif model_path or manifest_path:
         has_explicit_slice = bool(filament) or bool(manifest_path) or bool(overrides) or bool(algorithms) or process is not None or machine is not None
@@ -154,6 +157,7 @@ def open_in_slicer(
                 advisory_mode=advisory_mode,
                 include_bodies=include_bodies,
                 exclude_bodies=exclude_bodies,
+                copies=copies,
             )
             target = Path(res.sliced_file).resolve()
             prepared_from = res.model
@@ -168,10 +172,10 @@ def open_in_slicer(
                 notes.append("No filament specified for pre-slice; opened raw geometry directly.")
             else:
                 notes.append("Opened raw geometry without preset pre-slice.")
-            if include_bodies is not None or exclude_bodies is not None:
+            if include_bodies is not None or exclude_bodies is not None or (copies is not None and copies > 1):
                 notes.append(
-                    "include_bodies/exclude_bodies require pre-slicing (provide filament or manifest with prepare=True); "
-                    "opened unfiltered raw geometry."
+                    "include_bodies/exclude_bodies/copies require pre-slicing (provide filament or manifest with prepare=True); "
+                    "opened unmodified raw geometry."
                 )
             target = _resolve_existing_file(settings, model_path)
     else:

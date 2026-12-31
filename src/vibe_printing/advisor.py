@@ -878,6 +878,96 @@ def evaluate_inventory_advisories(
     ]
 
 
+def evaluate_intent_advisories(
+    manifest_obj: ResolvedManifest | None,
+    *,
+    process_cfg: dict[str, Any] | None = None,
+    locked_keys: dict[str, str] | None = None,
+    unapplied_constraints: list[dict[str, Any]] | None = None,
+) -> list[Advisory]:
+    """Emit structured advisories for ManufacturingIntent tolerances and unapplied feature constraints."""
+    advisories: list[Advisory] = []
+    p_cfg = process_cfg or {}
+    locks = locked_keys or {}
+
+    if manifest_obj is not None and manifest_obj.elephant_foot_relief_modeled is False:
+        if "elefant_foot_compensation" in p_cfg and _unwrap_scalar(p_cfg.get("elefant_foot_compensation")) != "":
+            cur_ef = _read_float(p_cfg, "elefant_foot_compensation", 0.0) or 0.0
+        else:
+            cur_ef = _read_float(presets.load_settings_catalog(), "elefant_foot_compensation", 0.15) or 0.0
+        if cur_ef <= 1e-4:
+            rec, cur, conflicts = _filter_locked({"elefant_foot_compensation": 0.15}, p_cfg, locks)
+            advisories.append(
+                Advisory(
+                    id="elephant_foot_compensation_recommended",
+                    category="first_layer",
+                    severity="warning" if manifest_obj.tolerances_baked_in else "suggestion",
+                    auto_applicable=bool(rec),
+                    title="Enable first-layer elephant-foot compensation (not modeled in CAD)",
+                    reason=(
+                        "ManufacturingIntent sets tolerances.elephant_foot_relief_modeled=false, but effective "
+                        "elefant_foot_compensation is 0 mm. Setting elefant_foot_compensation=0.15 mm "
+                        "(typical 0.15-0.20 mm) prevents first-layer squish from encroaching on Z=0 edges."
+                    ),
+                    evidence={
+                        "elephant_foot_relief_modeled": False,
+                        "current_elefant_foot_compensation_mm": cur_ef,
+                        "recommended_range_mm": [0.15, 0.20],
+                    },
+                    recommended_overrides=rec,
+                    current_values=cur,
+                    conflicts_with=conflicts,
+                )
+            )
+        else:
+            advisories.append(
+                Advisory(
+                    id="elephant_foot_compensation_active",
+                    category="first_layer",
+                    severity="info",
+                    auto_applicable=False,
+                    title=f"Elephant-foot compensation active ({cur_ef:g} mm) per CAD intent",
+                    reason=(
+                        f"ManufacturingIntent sets tolerances.elephant_foot_relief_modeled=false; active preset "
+                        f"applies elefant_foot_compensation={cur_ef:g} mm (typical 0.15-0.20 mm; consider "
+                        "0.18-0.20 mm on Textured PEI if Z=0 mating edges bind)."
+                    ),
+                    evidence={
+                        "elephant_foot_relief_modeled": False,
+                        "current_elefant_foot_compensation_mm": cur_ef,
+                        "recommended_range_mm": [0.15, 0.20],
+                    },
+                    current_values={"elefant_foot_compensation": f"{cur_ef:g}"},
+                )
+            )
+
+    for item in unapplied_constraints or []:
+        flabel = str(item.get("feature_label") or item.get("feature_id") or "feature")
+        rule = str(item.get("rule") or "unknown")
+        strength = str(item.get("strength") or "prefer")
+        why = str(item.get("unapplied_reason") or "not supported in headless CLI")
+        cad_reason = str(item.get("reason") or "").strip()
+        sugg = str(item.get("suggestion") or "").strip()
+        parts = [why]
+        if cad_reason:
+            parts.append(f"CAD reason: {cad_reason}")
+        if sugg:
+            parts.append(sugg)
+        advisories.append(
+            Advisory(
+                id="intent_unapplied_feature_constraint",
+                category="layout",
+                severity="warning",
+                auto_applicable=False,
+                title=f"Feature '{flabel}' constraint '{rule}' ({strength}) not auto-applied",
+                reason=" ".join(parts),
+                evidence=dict(item),
+            )
+        )
+
+    return advisories
+
+
 def collect_auto_overrides(
     advisories: list[Advisory],
     *,
@@ -941,6 +1031,7 @@ class MergedSettingsPlan:
     conflict_notes: list[str]
     preserved_from_intent: list[str] = field(default_factory=list)
     caller_overridden_keys: set[str] = field(default_factory=set)
+    copies: int = 1
 
 
 def _spiral_incompatible_reasons(
@@ -948,6 +1039,7 @@ def _spiral_incompatible_reasons(
     spec_names: set[str],
     has_spiral_breaking_posts: bool,
     reinforced_regions: list[dict[str, Any]] | None = None,
+    features: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Return concrete reasons why *cfg* / *spec_names* cannot coexist with spiral_mode=1."""
     from .algorithms.native import _SPIRAL_INCOMPATIBLE_ALGOS
@@ -985,6 +1077,21 @@ def _spiral_incompatible_reasons(
                 reinf_labels.append(str(reg.get("label") or (reg.get("selector") or {}).get("name") or "region"))
         if reinf_labels:
             reasons.append(f"reinforced_regions ({', '.join(reinf_labels)})")
+    if features:
+        feat_labels: list[str] = []
+        for feat in features:
+            if not isinstance(feat, dict):
+                continue
+            flabel = str(feat.get("label") or feat.get("id") or "feature")
+            for cons in feat.get("constraints") or []:
+                if not isinstance(cons, dict):
+                    continue
+                rule = str(cons.get("rule") or "").strip()
+                strength = str(cons.get("strength") or "prefer").strip().lower()
+                if rule in ("solid_region", "extra_perimeters", "ironing") and strength in ("must", "prefer"):
+                    feat_labels.append(f"{flabel}:{rule}")
+        if feat_labels:
+            reasons.append(f"features ({', '.join(feat_labels)})")
     return reasons
 
 
@@ -1021,10 +1128,12 @@ def merge_intent_and_caller_settings(
     caller_filament: str | None = None,
     caller_plate_type: str | None = None,
     caller_arrange: bool | None = None,
+    caller_copies: int | None = None,
     default_machine: str | None = None,
     default_process: str | None = None,
     default_plate_type: str = "Textured PEI Plate",
     default_arrange: bool = True,
+    default_copies: int = 1,
 ) -> MergedSettingsPlan:
     """Merge designer metadata with caller targets/algorithms/overrides under strict designer-first precedence.
 
@@ -1084,6 +1193,12 @@ def merge_intent_and_caller_settings(
     res_filament = _resolve_target("filament", caller_filament, None)
     res_plate_type = str(_resolve_target("plate_type", caller_plate_type, default_plate_type))
     res_arrange = bool(_resolve_target("arrange", caller_arrange, default_arrange))
+    if caller_copies is not None:
+        res_copies = threemf.validate_copies(caller_copies)
+    elif manifest_obj is not None and manifest_obj.copies is not None:
+        res_copies = threemf.validate_copies(manifest_obj.copies)
+    else:
+        res_copies = threemf.validate_copies(default_copies)
 
     combined: dict[str, Any] = dict(manifest_effective)
     locked_keys: dict[str, str] = {k: "manifest" for k in manifest_effective}
@@ -1098,6 +1213,7 @@ def merge_intent_and_caller_settings(
         manifest_spec_names,
         manifest_spiral_breaking_posts,
         reinforced_regions=manifest_obj.reinforced_regions if manifest_obj else None,
+        features=manifest_obj.features if manifest_obj else None,
     )
     caller_overridden_keys: set[str] = set()
 
@@ -1323,6 +1439,7 @@ def merge_intent_and_caller_settings(
         conflict_notes=conflict_notes,
         preserved_from_intent=preserved_list,
         caller_overridden_keys=caller_overridden_keys,
+        copies=res_copies,
     )
 
 
@@ -1341,6 +1458,7 @@ def analyze_model(
     override_intent: bool = False,
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> PreflightReport:
     """Inspect a model's geometry + resolved presets/material and return a PreflightReport (<200ms)."""
 
@@ -1395,6 +1513,7 @@ def analyze_model(
         caller_process=process,
         caller_filament=filament,
         caller_plate_type=plate_type,
+        caller_copies=copies,
         default_machine=settings.default_machine,
         default_process=settings.default_process,
         default_plate_type="Textured PEI Plate",
@@ -1403,6 +1522,7 @@ def analyze_model(
     process = plan.process
     filament = plan.filament
     plate_type = plan.plate_type
+    eff_copies = plan.copies
 
     chosen_engine = engine or settings.default_engine
 
@@ -1441,34 +1561,81 @@ def analyze_model(
             f"slicing {model.suffix or 'model'} globally."
         )
 
+    features = list(manifest_obj.features) if manifest_obj else []
+    design_lh = manifest_obj.design_layer_height_mm if manifest_obj else None
+    lh_hints = manifest_obj.layer_height_hints if manifest_obj else None
+    bed_xy, _ = geometry.parse_bed_geometry(m_cfg)
+
     brim_width = _read_float(p_cfg, "brim_width", 5.0) or 5.0
-    if is_3mf and (include_bodies is not None or exclude_bodies is not None):
+    applied_height_ranges: list[dict[str, Any]] = []
+    unapplied_constraints: list[dict[str, Any]] = []
+
+    if is_3mf and (include_bodies is not None or exclude_bodies is not None or eff_copies > 1):
         with tempfile.TemporaryDirectory(prefix="vibe-printing-analyze-") as tmp_dir_str:
             prep = threemf.prepare_3mf_for_slicing(
                 model,
                 Path(tmp_dir_str) / model.name,
                 reinforced_regions=body_regions,
+                features=features,
                 include_bodies=include_bodies,
                 exclude_bodies=exclude_bodies,
+                copies=eff_copies,
                 global_process=p_cfg,
+                machine_cfg=m_cfg,
+                design_layer_height_mm=design_lh,
+                layer_height_hints=lh_hints,
+                bed_size_mm=bed_xy,
                 caller_overridden_keys=caller_overridden_keys,
                 override_intent=override_intent,
             )
             notes.extend(prep.notes)
+            applied_height_ranges = prep.applied_height_ranges
+            unapplied_constraints = prep.unapplied_constraints
             geom = geometry.analyze_model_geometry(prep.output_path, machine_cfg=m_cfg, brim_width_mm=brim_width)
             geom.model_path = str(model)
+    elif model.suffix.lower() == ".stl" and (eff_copies > 1 or features):
+        with tempfile.TemporaryDirectory(prefix="vibe-printing-analyze-") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            base_3mf = threemf.stl_to_3mf(model, tmp_dir / f"{model.stem}-base.3mf")
+            prep = threemf.prepare_3mf_for_slicing(
+                base_3mf,
+                tmp_dir / f"{model.stem}.3mf",
+                features=features,
+                copies=eff_copies,
+                global_process=p_cfg,
+                machine_cfg=m_cfg,
+                design_layer_height_mm=design_lh,
+                layer_height_hints=lh_hints,
+                bed_size_mm=bed_xy,
+                caller_overridden_keys=caller_overridden_keys,
+                override_intent=override_intent,
+                dry_run=(eff_copies == 1),
+            )
+            notes.extend(prep.notes)
+            applied_height_ranges = prep.applied_height_ranges
+            unapplied_constraints = prep.unapplied_constraints
+            geom_src = prep.output_path if eff_copies > 1 else model
+            geom = geometry.analyze_model_geometry(geom_src, machine_cfg=m_cfg, brim_width_mm=brim_width)
+            geom.model_path = str(model)
     else:
-        if is_3mf and body_regions:
+        if is_3mf and (body_regions or features):
             prep = threemf.prepare_3mf_for_slicing(
                 model,
                 model,
                 reinforced_regions=body_regions,
+                features=features,
                 global_process=p_cfg,
+                machine_cfg=m_cfg,
+                design_layer_height_mm=design_lh,
+                layer_height_hints=lh_hints,
+                bed_size_mm=bed_xy,
                 caller_overridden_keys=caller_overridden_keys,
                 override_intent=override_intent,
                 dry_run=True,
             )
             notes.extend(prep.notes)
+            applied_height_ranges = prep.applied_height_ranges
+            unapplied_constraints = prep.unapplied_constraints
         geom = geometry.analyze_model_geometry(model, machine_cfg=m_cfg, brim_width_mm=brim_width)
     advisories = evaluate_advisories(
         geom,
@@ -1478,16 +1645,24 @@ def analyze_model(
         plate_type=plate_type,
         locked_keys=plan.locked_keys,
     )
+    intent_advs = evaluate_intent_advisories(
+        manifest_obj,
+        process_cfg=p_cfg,
+        locked_keys=plan.locked_keys,
+        unapplied_constraints=unapplied_constraints,
+    )
     inv_advs = evaluate_inventory_advisories(
         settings,
         filament_name=filament,
         material_family=normalize_material_family(f_cfg.get("filament_type")),
     )
+    if intent_advs:
+        advisories.extend(intent_advs)
     if inv_advs:
         advisories.extend(inv_advs)
     if plan.conflict_advisories:
         advisories.extend(plan.conflict_advisories)
-    if inv_advs or plan.conflict_advisories:
+    if intent_advs or inv_advs or plan.conflict_advisories:
         advisories.sort(key=lambda a: (SEVERITY_ORDER.get(a.severity, 9), a.id))
 
     suggested_overrides, _ = collect_auto_overrides(advisories, min_severity="suggestion")
@@ -1503,6 +1678,8 @@ def analyze_model(
         "nozzle_diameter_mm": _read_float(m_cfg, "nozzle_diameter", 0.4) or 0.4,
         "intent_loaded": manifest_obj is not None,
         "override_intent": override_intent,
+        "copies": eff_copies,
+        "feature_height_ranges": applied_height_ranges,
     }
 
     return PreflightReport(

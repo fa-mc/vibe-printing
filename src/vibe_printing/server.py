@@ -2,18 +2,134 @@
 
 from __future__ import annotations
 
+import asyncio
+import collections
+import contextlib
+import contextvars
+import errno
+import functools
+import inspect
+import io
 import os
+import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
 
+import anyio
 import mcp.types as mcp_types
+from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.server.fastmcp import FastMCP
+from mcp.shared.message import SessionMessage
 
 from . import advisor, algorithms, bambu_cam, bambu_connect, bambu_lan, calibration, calibration_cv, camera, gui, inventory, monitor, presets, preview, slicer, spoolman
 from .config import load_settings
 
-mcp = FastMCP("vibe-printing")
+_CURRENT_CANCEL_EVENT: contextvars.ContextVar[threading.Event | None] = contextvars.ContextVar(
+    "vibe_printing_cancel_event",
+    default=None,
+)
+_CANCEL_LOCK = threading.Lock()
+_ACTIVE_CANCEL_EVENTS: dict[tuple[str, Any], threading.Event] = {}
+_EARLY_CANCELLED_IDS: collections.deque[tuple[str, Any]] = collections.deque(maxlen=256)
+_CRITICAL_CLEANUPS: set[threading.Event] = set()
+_BENIGN_PIPE_ERRNOS = frozenset({
+    errno.EPIPE,
+    errno.EINVAL,
+    errno.EBADF,
+    errno.ECONNRESET,
+    errno.EIO,
+    109,  # Windows ERROR_BROKEN_PIPE
+    232,  # Windows ERROR_NO_DATA ("The pipe is being closed")
+})
+
+
+def _request_id_key(request_id: Any) -> tuple[str, Any] | None:
+    """Normalize a JSON-RPC requestId preserving type so int(42) and str('42') match accurately."""
+    if request_id is None:
+        return None
+    return (type(request_id).__name__, request_id)
+
+
+def _mark_request_cancelled(request_id: Any) -> None:
+    """Signal an in-flight tool thread or record an early cancellation if the tool has not entered yet."""
+    key = _request_id_key(request_id)
+    if key is None:
+        return
+    with _CANCEL_LOCK:
+        ev = _ACTIVE_CANCEL_EVENTS.get(key)
+        if ev is not None:
+            ev.set()
+        elif key not in _EARLY_CANCELLED_IDS:
+            _EARLY_CANCELLED_IDS.append(key)
+
+
+def _clear_early_cancellations() -> None:
+    with _CANCEL_LOCK:
+        _EARLY_CANCELLED_IDS.clear()
+
+
+def _cancel_all_active_requests() -> None:
+    """Signal cooperative cancellation to all in-flight worker threads on transport shutdown."""
+    with _CANCEL_LOCK:
+        for ev in _ACTIVE_CANCEL_EVENTS.values():
+            ev.set()
+
+
+class _CancellableFastMCP(FastMCP):
+    """FastMCP subclass that executes sync tools on worker threads with cooperative cancellation."""
+
+    def add_tool(self, fn: Any, **kwargs: Any) -> Any:
+        if inspect.iscoroutinefunction(fn):
+            return super().add_tool(fn, **kwargs)
+
+        @functools.wraps(fn)
+        async def _threaded_tool(*args: Any, **kw: Any) -> Any:
+            req_key: tuple[str, Any] | None = None
+            try:
+                # Read raw request_id (preserving int vs str) instead of FastMCP Context's str-cast property.
+                raw_rid = self._mcp_server.request_context.request_id
+                req_key = _request_id_key(raw_rid)
+            except Exception:  # noqa: BLE001
+                req_key = None
+
+            cancel_ev = threading.Event()
+            if req_key is not None:
+                with _CANCEL_LOCK:
+                    if req_key in _EARLY_CANCELLED_IDS:
+                        try:
+                            _EARLY_CANCELLED_IDS.remove(req_key)
+                        except ValueError:
+                            pass
+                        cancel_ev.set()
+                        # Raise a normal Exception (not bare CancelledError) so RequestResponder
+                        # always sends an error response and removes itself from BaseSession._in_flight.
+                        raise bambu_lan.PrintCancelledError("Request cancelled before execution started.")
+                    _ACTIVE_CANCEL_EVENTS[req_key] = cancel_ev
+
+            tok = _CURRENT_CANCEL_EVENT.set(cancel_ev)
+            try:
+                ctx = contextvars.copy_context()
+                return await anyio.to_thread.run_sync(
+                    functools.partial(ctx.run, fn, *args, **kw),
+                    abandon_on_cancel=True,
+                )
+            except BaseException:
+                cancel_ev.set()
+                raise
+            finally:
+                _CURRENT_CANCEL_EVENT.reset(tok)
+                if req_key is not None:
+                    with _CANCEL_LOCK:
+                        if _ACTIVE_CANCEL_EVENTS.get(req_key) is cancel_ev:
+                            _ACTIVE_CANCEL_EVENTS.pop(req_key, None)
+
+        _threaded_tool.__signature__ = inspect.signature(fn)  # type: ignore[attr-defined]
+        return super().add_tool(_threaded_tool, **kwargs)
+
+
+mcp = _CancellableFastMCP("vibe-printing")
 IDLE_STATES = {"IDLE", "FINISH", "FAILED"}
 
 APP_URI = "ui://vibe-printing/app.html"
@@ -120,12 +236,14 @@ def analyze_model(
     override_intent: bool = False,
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> dict[str, Any]:
     """Inspect a model's geometry + material/presets before slicing (<200ms) and return objective metrics + slicing advisories.
 
     When vibe-cading metadata (ManufacturingIntent / *.print.json) is present, designer settings are preserved by default
     (override_intent=False). Pass override_intent=True only when the user explicitly asks to override the designer.
     include_bodies / exclude_bodies: optional body name filters for multi-body .3mf plates.
+    copies: number of copies to arrange on the build plate (>= 1; defaults to manifest layout.copies or 1).
     """
     return advisor.analyze_model(
         _settings(),
@@ -141,6 +259,7 @@ def analyze_model(
         override_intent=override_intent,
         include_bodies=include_bodies,
         exclude_bodies=exclude_bodies,
+        copies=copies,
     ).to_dict()
 
 
@@ -180,6 +299,7 @@ def _build_slice_args(
     advisory_mode: str = "suggest",
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> dict[str, Any]:
     return slicer.slice_model(
         _settings(),
@@ -200,10 +320,11 @@ def _build_slice_args(
         advisory_mode=advisory_mode,
         include_bodies=include_bodies,
         exclude_bodies=exclude_bodies,
+        copies=copies,
     ).to_dict()
 
 
-@mcp.tool(meta=PANE_UI_META)
+@mcp.tool(meta=PANE_UI_META, structured_output=False)
 def open_slicer_ui(
     model_path: str | None = None,
     sliced_file: str | None = None,
@@ -266,10 +387,12 @@ def open_in_slicer(
     advisory_mode: str = "suggest",
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> dict[str, Any]:
     """Launch desktop OrcaSlicer (primary) or Bambu Studio GUI with a sliced project or pre-loaded model.
 
     include_bodies / exclude_bodies: optional body name filters applied when pre-slicing a multi-body .3mf (prepare=True).
+    copies: optional copy count (>= 1) applied when pre-slicing (prepare=True).
     """
     return gui.open_in_slicer(
         _settings(),
@@ -291,6 +414,7 @@ def open_in_slicer(
         advisory_mode=advisory_mode,
         include_bodies=include_bodies,
         exclude_bodies=exclude_bodies,
+        copies=copies,
     ).to_dict()
 
 
@@ -313,6 +437,7 @@ def slice_model(
     advisory_mode: str = "suggest",
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> dict[str, Any]:
     """Headlessly slice an STL/3MF (or vibe-cading ManufacturingIntent / *.print.json) with OrcaSlicer.
 
@@ -322,6 +447,8 @@ def slice_model(
     advisory_mode: 'suggest' (default: return geometry/material advisories without mutating settings) |
     'auto' (auto-apply safe parameter advisories, equivalent to algorithms=['geometry_auto']) | 'off'.
     include_bodies / exclude_bodies: optional body name filters for multi-body .3mf plates.
+    copies: number of copies to duplicate and arrange on the build plate (>= 1; defaults to manifest layout.copies or 1),
+    preserving embedded ManufacturingIntent, per-body reinforced_regions, and height-range modifiers.
     """
     return _build_slice_args(
         model_path=model_path,
@@ -341,6 +468,7 @@ def slice_model(
         advisory_mode=advisory_mode,
         include_bodies=include_bodies,
         exclude_bodies=exclude_bodies,
+        copies=copies,
     )
 
 
@@ -387,6 +515,7 @@ def app_analyze_model(
     override_intent: bool = False,
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> dict[str, Any]:
     """Run fast geometry + material preflight analysis for the Slicer UI."""
     return advisor.analyze_model(
@@ -402,6 +531,7 @@ def app_analyze_model(
         override_intent=override_intent,
         include_bodies=include_bodies,
         exclude_bodies=exclude_bodies,
+        copies=copies,
     ).to_dict()
 
 
@@ -422,6 +552,7 @@ def app_run_slice(
     advisory_mode: str = "suggest",
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> dict[str, Any]:
     """Run headless OrcaSlicer / Bambu slice directly from the Slicer UI."""
     return _build_slice_args(
@@ -440,6 +571,7 @@ def app_run_slice(
         advisory_mode=advisory_mode,
         include_bodies=include_bodies,
         exclude_bodies=exclude_bodies,
+        copies=copies,
     )
 
 
@@ -555,10 +687,12 @@ def compare_slices(
     override_intent: bool = False,
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> list[dict[str, Any]]:
     """Slice a model across multiple algorithm/setting variants side-by-side to compare time and filament.
 
     include_bodies / exclude_bodies: optional body name filters for multi-body .3mf plates (also overrideable per variant).
+    copies: optional copy count (>= 1; also overrideable per variant).
     """
     return slicer.compare_slices(
         _settings(),
@@ -572,6 +706,7 @@ def compare_slices(
         override_intent=override_intent,
         include_bodies=include_bodies,
         exclude_bodies=exclude_bodies,
+        copies=copies,
     )
 
 
@@ -666,6 +801,8 @@ def start_print(
     bed_leveling: bool = True,
 ) -> dict[str, Any]:
     """Upload a .gcode.3mf over FTPS and start printing (requires user_confirmed=True + LAN/Developer mode)."""
+    cancel_ev = _CURRENT_CANCEL_EVENT.get()
+    bambu_lan._check_cancelled(cancel_ev, "pre_validation")
     if not user_confirmed:
         raise PermissionError("Refusing to start: get the user's explicit yes in chat first, then pass user_confirmed=True.")
     path = Path(sliced_file).resolve()
@@ -681,6 +818,7 @@ def start_print(
     else:
         raise ValueError("ams_slot must be 1-4, or 0 for the external spool")
 
+    bambu_lan._check_cancelled(cancel_ev, "pre_inventory_check")
     inv_check = inventory.check_filament_for_job(
         s,
         str(path),
@@ -699,7 +837,17 @@ def start_print(
             f"(short by {inv_check['shortfall_g']:.1f}g). Pass allow_low_filament=True to override."
         )
 
-    state = bambu_lan.get_state(s)
+    bambu_lan._check_cancelled(cancel_ev, "pre_printer_state")
+    if cancel_ev is not None:
+        gs_sig = inspect.signature(bambu_lan.get_state)
+        if "cancel_event" in gs_sig.parameters or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in gs_sig.parameters.values()
+        ):
+            state = bambu_lan.get_state(s, cancel_event=cancel_ev)
+        else:
+            state = bambu_lan.get_state(s)
+    else:
+        state = bambu_lan.get_state(s)
     status = bambu_lan.summarize_status(state, s)
     if status["state"] not in IDLE_STATES:
         raise RuntimeError(f"Printer is {status['state']} (job {status['job']!r}); not starting another print.")
@@ -714,7 +862,32 @@ def start_print(
         raise ValueError(
             f"Slot {ams_slot} holds {tray['type']!r} ({tray['name']}), but job was sliced for {summary['filament_type']!r}."
         )
-    result = bambu_lan.start_print(s, str(path), tray_index, bed_leveling=bed_leveling)
+
+    bambu_lan._check_cancelled(cancel_ev, "pre_start_print")
+    done_ev = threading.Event()
+    with _CANCEL_LOCK:
+        _CRITICAL_CLEANUPS.add(done_ev)
+    try:
+        if cancel_ev is not None:
+            sig = inspect.signature(bambu_lan.start_print)
+            if "cancel_event" in sig.parameters or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            ):
+                result = bambu_lan.start_print(
+                    s,
+                    str(path),
+                    tray_index,
+                    bed_leveling=bed_leveling,
+                    cancel_event=cancel_ev,
+                )
+            else:
+                result = bambu_lan.start_print(s, str(path), tray_index, bed_leveling=bed_leveling)
+        else:
+            result = bambu_lan.start_print(s, str(path), tray_index, bed_leveling=bed_leveling)
+    finally:
+        done_ev.set()
+        with _CANCEL_LOCK:
+            _CRITICAL_CLEANUPS.discard(done_ev)
     return {"job": summary, "slot": tray, "printer": result, "inventory_check": inv_check}
 
 
@@ -1198,10 +1371,269 @@ def apply_calibration_result(
     )
 
 
+def _is_benign_stdio_error(exc: BaseException) -> bool:
+    """Return True if *exc* (or every leaf of a BaseExceptionGroup) is a clean transport/cancel shutdown."""
+    if isinstance(exc, BaseExceptionGroup):
+        return bool(exc.exceptions) and all(_is_benign_stdio_error(sub) for sub in exc.exceptions)
+    if isinstance(
+        exc,
+        (
+            BrokenPipeError,
+            EOFError,
+            ConnectionError,
+            KeyboardInterrupt,
+            anyio.ClosedResourceError,
+            anyio.BrokenResourceError,
+            anyio.get_cancelled_exc_class(),
+        ),
+    ):
+        return True
+    if isinstance(exc, OSError):
+        err_no = getattr(exc, "errno", None)
+        win_err = getattr(exc, "winerror", None)
+        if err_no in _BENIGN_PIPE_ERRNOS or win_err in _BENIGN_PIPE_ERRNOS:
+            return True
+    return False
+
+
+def _write_stdout_bytes(buf: Any, data: bytes) -> None:
+    buf.write(data)
+    buf.flush()
+
+
+@contextlib.asynccontextmanager
+async def _hardened_stdio_server(
+    stdin: anyio.AsyncFile[str] | None = None,
+    stdout: anyio.AsyncFile[str] | None = None,
+):
+    """Hardened MCP stdio transport resilient to mid-call cancellation and abrupt Windows/POSIX pipe closes."""
+    raw_stdin_buf = sys.stdin.buffer if stdin is None else None
+    raw_stdout_buf = sys.stdout.buffer if stdout is None else None
+
+    read_stream_writer: MemoryObjectSendStream[SessionMessage | Exception]
+    read_stream: MemoryObjectReceiveStream[SessionMessage | Exception]
+    write_stream: MemoryObjectSendStream[SessionMessage]
+    write_stream_reader: MemoryObjectReceiveStream[SessionMessage]
+
+    read_stream_writer, read_stream = anyio.create_memory_object_stream(0)
+    write_stream, write_stream_reader = anyio.create_memory_object_stream(0)
+
+    _clear_early_cancellations()
+
+    line_queue: asyncio.Queue[bytes | BaseException] | None = None
+    stop_pump = threading.Event()
+    if stdin is None:
+        assert raw_stdin_buf is not None
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None:
+            line_queue = asyncio.Queue()
+
+            def _stdin_pump() -> None:
+                assert raw_stdin_buf is not None
+                assert line_queue is not None
+                raw_fd: int | None = None
+                try:
+                    raw_fd = sys.stdin.fileno()
+                except (AttributeError, io.UnsupportedOperation, OSError, ValueError):
+                    raw_fd = None
+
+                if raw_fd is not None:
+                    # Read directly from the OS file descriptor so interpreter shutdown never hits
+                    # Python 3.13's _enter_buffered_busy abort on a locked BufferedReader when stdout closes first.
+                    buf = bytearray()
+                    while not stop_pump.is_set():
+                        try:
+                            chunk = os.read(raw_fd, 65536)
+                        except BaseException as pump_exc:  # noqa: BLE001
+                            with contextlib.suppress(RuntimeError):
+                                running_loop.call_soon_threadsafe(line_queue.put_nowait, pump_exc)
+                            return
+                        if not chunk:
+                            if buf:
+                                with contextlib.suppress(RuntimeError):
+                                    running_loop.call_soon_threadsafe(line_queue.put_nowait, bytes(buf))
+                                buf.clear()
+                            with contextlib.suppress(RuntimeError):
+                                running_loop.call_soon_threadsafe(line_queue.put_nowait, b"")
+                            return
+                        buf.extend(chunk)
+                        while True:
+                            nl = buf.find(b"\n")
+                            if nl < 0:
+                                break
+                            line_bytes = bytes(buf[: nl + 1])
+                            del buf[: nl + 1]
+                            with contextlib.suppress(RuntimeError):
+                                running_loop.call_soon_threadsafe(line_queue.put_nowait, line_bytes)
+                    return
+
+                while not stop_pump.is_set():
+                    try:
+                        raw_line = raw_stdin_buf.readline()
+                    except BaseException as pump_exc:  # noqa: BLE001
+                        with contextlib.suppress(RuntimeError):
+                            running_loop.call_soon_threadsafe(line_queue.put_nowait, pump_exc)
+                        return
+                    with contextlib.suppress(RuntimeError):
+                        running_loop.call_soon_threadsafe(line_queue.put_nowait, raw_line)
+                    if not raw_line:
+                        return
+
+            # Daemon thread ensures a blocked stdin.readline() never prevents process exit if stdout closes first.
+            threading.Thread(target=_stdin_pump, name="vibe-printing-stdin", daemon=True).start()
+
+    async def _next_stdin_line() -> str:
+        if stdin is not None:
+            return await stdin.readline()
+        if line_queue is not None:
+            item = await line_queue.get()
+            if isinstance(item, BaseException):
+                raise item
+            return item.decode("utf-8", errors="replace") if item else ""
+        assert raw_stdin_buf is not None
+        raw = await anyio.to_thread.run_sync(raw_stdin_buf.readline, abandon_on_cancel=True)
+        return raw.decode("utf-8", errors="replace") if raw else ""
+
+    async def _emit_stdout_line(payload: str) -> None:
+        if stdout is not None:
+            await stdout.write(payload + "\n")
+            await stdout.flush()
+            return
+        assert raw_stdout_buf is not None
+        await anyio.to_thread.run_sync(
+            _write_stdout_bytes,
+            raw_stdout_buf,
+            (payload + "\n").encode("utf-8"),
+            abandon_on_cancel=True,
+        )
+
+    try:
+        async with anyio.create_task_group() as tg:
+            async def stdin_reader() -> None:
+                try:
+                    async with read_stream_writer:
+                        while True:
+                            line = await _next_stdin_line()
+                            if not line:
+                                break
+                            if not line.strip():
+                                continue
+                            try:
+                                message = mcp_types.JSONRPCMessage.model_validate_json(line)
+                            except Exception as exc:  # noqa: BLE001
+                                try:
+                                    await read_stream_writer.send(exc)
+                                except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                                    break
+                                continue
+
+                            root_msg = message.root
+                            if (
+                                isinstance(root_msg, mcp_types.JSONRPCNotification)
+                                and root_msg.method == "notifications/cancelled"
+                                and isinstance(root_msg.params, dict)
+                            ):
+                                _mark_request_cancelled(root_msg.params.get("requestId"))
+
+                            try:
+                                await read_stream_writer.send(SessionMessage(message))
+                            except (anyio.ClosedResourceError, anyio.BrokenResourceError):
+                                break
+                except (
+                    anyio.ClosedResourceError,
+                    anyio.BrokenResourceError,
+                    BrokenPipeError,
+                    EOFError,
+                    OSError,
+                    ValueError,
+                ):
+                    await anyio.lowlevel.checkpoint()
+                finally:
+                    _cancel_all_active_requests()
+
+            async def stdout_writer() -> None:
+                try:
+                    async with write_stream_reader:
+                        async for session_message in write_stream_reader:
+                            try:
+                                payload = session_message.message.model_dump_json(by_alias=True, exclude_none=True)
+                            except Exception as ser_exc:  # noqa: BLE001
+                                try:
+                                    sys.stderr.write(f"vibe-printing-mcp: failed to serialize JSON-RPC response: {ser_exc}\n")
+                                    sys.stderr.flush()
+                                except (OSError, ValueError):
+                                    pass
+                                continue
+                            await _emit_stdout_line(payload)
+                except (
+                    anyio.ClosedResourceError,
+                    anyio.BrokenResourceError,
+                    BrokenPipeError,
+                    OSError,
+                    ValueError,
+                ):
+                    _cancel_all_active_requests()
+                    tg.cancel_scope.cancel()
+                    await anyio.lowlevel.checkpoint()
+
+            tg.start_soon(stdin_reader)
+            tg.start_soon(stdout_writer)
+            try:
+                yield read_stream, write_stream
+            finally:
+                _cancel_all_active_requests()
+                tg.cancel_scope.cancel()
+    finally:
+        stop_pump.set()
+        _clear_early_cancellations()
+
+
+async def _run_stdio_hardened() -> None:
+    async with _hardened_stdio_server() as (read_stream, write_stream):
+        await mcp._mcp_server.run(
+            read_stream,
+            write_stream,
+            mcp._mcp_server.create_initialization_options(),
+        )
+
+
+def _drain_critical_cleanups(timeout_s: float = 10.5) -> None:
+    """Wait briefly for any in-flight start_print cancellation rollback before process exit."""
+    with _CANCEL_LOCK:
+        pending = list(_CRITICAL_CLEANUPS)
+    if not pending:
+        return
+    deadline = time.monotonic() + timeout_s
+    for ev in pending:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            break
+        ev.wait(rem)
+
+
 def main() -> None:
     s = _settings()
     s.output_dir.mkdir(parents=True, exist_ok=True)
-    mcp.run()
+    try:
+        anyio.run(_run_stdio_hardened)
+    except BaseException as exc:
+        if not _is_benign_stdio_error(exc):
+            raise
+    finally:
+        _cancel_all_active_requests()
+        _drain_critical_cleanups(timeout_s=10.5)
+        bambu_lan.close_monitor_bridges()
+        # Prevent Python interpreter teardown from printing noisy OSError on a broken Windows stdout pipe.
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            try:
+                sys.stdout = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+            except OSError:
+                pass
 
 
 if __name__ == "__main__":

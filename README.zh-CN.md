@@ -19,8 +19,8 @@
   * **编程式 G-code 打包：** 通过 `package_gcode` 将原始 G-code 或 FullControl G-code 打包为可直接交由拓竹打印机使用的 `.gcode.3mf`。
 * **自适应打印监控：** 分层 MQTT 遥测 + 局域网摄像头 + 本地 CV 预筛选 + 按需视觉巡检，并配备安全的自动暂停保护机制。
 * **视觉自动流量与压力提前校准（P1S / X1 / A1）：** 自动生成紧凑的刚性装配 `.gcode.3mf` 校准测试盘（含 4 个角部 L 型定位基准、YOLO/Fine 流量比测试块精准逐块相对挤出缩放、以及 90° 压力提前 V 形测试条逐条注入拓竹 `M900 K... L1000 M10`），通过 P1S 局域网 6000 端口摄像头、手机照片、HTTP/MJPEG 快照或 USB 微距摄像头采集图像（`camera.py`），执行透视矫正与本地 CV 评分并输出诊断拼图（`analyze_calibration_capture`），经确认后安全写回耗材预设、按喷嘴合并耗材卷校准溯源并记录至 `ledger/calibrations.jsonl`（`apply_calibration_result`）。详见 [`docs/PHASE2_AUTO_CALIBRATION.md`](docs/PHASE2_AUTO_CALIBRATION.md)。
-* **`vibe-cading` 与 `vibe-cading-platform` 契约（`*.print.json` 与 `ManufacturingIntent` v1.0）：** 模型携带制造意图及 CAD 侧已应用的公差元数据（`schemas/print_intent.schema.json`），使切片器自动避免重复施加 XY 间隙与象脚补偿、通过临时 `Metadata/model_settings.config` 为多实体 `.3mf`（含 `<components>` 装配体）逐体应用 `structural.reinforced_regions` 局部强化参数，并支持通过 `include_bodies` / `exclude_bodies` 按实体名称筛选打印盘内容。
-* **内置切片 UI 与桌面切片软件交接：** 在 Antigravity 中打开交互式 MCP 应用（`open_slicer_ui`），提供 3D 打印盘与 G-code 分层预览器（支持显示 Bricklayers 交错壁面与非平面 Z 轴刀路）以及预设/算法控制；支持通过 `open_in_slicer` 交接至 **OrcaSlicer GUI**（用于接缝/支撑绘制）或 **Bambu Studio**，以及通过 **Bambu Connect** / **局域网（LAN）** 下发打印（`start_print` 必须传入 `user_confirmed=True`）。
+* **`vibe-cading` 与 `vibe-cading-platform` 契约（`*.print.json` 与 `ManufacturingIntent` v1.0）：** 模型携带制造意图及 CAD 侧已应用的公差元数据（`schemas/print_intent.schema.json`），使切片器自动避免重复施加 XY 间隙与已建模的象脚补偿（并在 `elephant_foot_relief_modeled: false` 时输出结构化的 `elefant_foot_compensation` 建议）、通过临时 `Metadata/model_settings.config` 为多实体 `.3mf`（含 `<components>` 装配体）逐体应用 `structural.reinforced_regions` 局部强化参数、将区域级 `features[*].constraints`（例如 `fine_layers` 偏好/禁止 Z 区间）转换为 `Metadata/layer_config_ranges.xml` 高度区间修改器（对无法自动应用的约束显式发出告警，绝不静默丢弃），并支持 `include_bodies` / `exclude_bodies` 实体筛选以及面向 `.3mf`/`.stl` 的原生 `copies` 多份排盘复制。
+* **内置切片 UI 与桌面切片软件交接：** 在 Antigravity 中打开交互式 MCP 应用（`open_slicer_ui`），提供 3D 打印盘与 G-code 分层预览器（支持显示 Bricklayers 交错壁面与非平面 Z 轴刀路）以及预设/算法控制；支持通过 `open_in_slicer` 交接至 **OrcaSlicer GUI**（用于接缝/支撑绘制）或 **Bambu Studio**，以及通过 **Bambu Connect** / **局域网（LAN）** 下发打印（`start_print` 必须传入 `user_confirmed=True`，并在 FTPS 上传期间及下发 MQTT 启动指令前持续检查 MCP 取消信号）。
 
 ## 个人数据分离与可选的 GitHub Gist 同步
 
@@ -53,6 +53,9 @@ vibe-printing analyze model.stl --filament "My PETG - Tuned" --process "0.20mm S
 
 # 使用 geometry_auto + Scarf Seam + Z Anti-Aliasing + Bricklayers 进行无头切片
 vibe-printing slice model.stl --filament "My PETG - Tuned" --algo geometry_auto --algo scarf_seam --algo z_anti_aliasing --algo bricklayers --bambu-connect
+
+# 一次排盘切片 2 份副本（自动保留内嵌 ManufacturingIntent、局部强化与高度区间修改器）
+vibe-printing slice part.3mf --filament "My PETG - Tuned" --copies 2
 
 # 切片多实体 .3mf 套件并跳过指定实体（按实体的 reinforced_regions 强化参数会自动生效）
 vibe-printing slice kit.3mf --filament "My PETG - Tuned" --exclude-body shaft_coupler_d3175

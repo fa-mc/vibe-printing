@@ -76,6 +76,7 @@ class SliceResult:
     filament_grams: float
     bbox_mm: dict[str, float]
     arranged: bool = True
+    copies: int = 1
     overrides: dict[str, list[str]] = field(default_factory=dict)
     post_processors: list[dict[str, Any]] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
@@ -507,6 +508,7 @@ def slice_model(
     advisory_mode: str = "suggest",
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> SliceResult:
     if advisory_mode not in ("suggest", "auto", "off"):
         raise ValueError(f"advisory_mode must be 'suggest', 'auto', or 'off', got {advisory_mode!r}")
@@ -555,6 +557,7 @@ def slice_model(
         caller_filament=filament,
         caller_plate_type=plate_type,
         caller_arrange=arrange,
+        caller_copies=copies,
         default_machine=settings.default_machine,
         default_process=settings.default_process,
         default_plate_type="Textured PEI Plate",
@@ -565,12 +568,18 @@ def slice_model(
     filament = merge_plan.filament
     plate_type = merge_plan.plate_type
     arrange = merge_plan.arrange
+    eff_copies = merge_plan.copies
 
     if not model.is_file():
         raise FileNotFoundError(f"Model not found: {model}")
     is_3mf = model.suffix.lower() == ".3mf"
+    is_stl = model.suffix.lower() == ".stl"
     if (include_bodies is not None or exclude_bodies is not None) and not is_3mf:
         raise ValueError("include_bodies and exclude_bodies are only supported for .3mf models.")
+    if (center_x is not None or center_y is not None) and eff_copies > 1:
+        raise ValueError("center_x/center_y placement is only supported when copies=1.")
+    if eff_copies > 1 and not (is_3mf or is_stl):
+        raise ValueError(f"copies > 1 is only supported for .3mf and .stl models, got {model.suffix!r}.")
     if not filament:
         raise ValueError("filament is required (either directly or in the manifest).")
     if plate_type not in PLATE_TYPES:
@@ -595,6 +604,9 @@ def slice_model(
         and isinstance(r.get("selector"), dict)
         and str((r.get("selector") or {}).get("type", "")).strip() == "body"
     ]
+    features = list(manifest_obj.features) if manifest_obj else []
+    design_lh = manifest_obj.design_layer_height_mm if manifest_obj else None
+    lh_hints = manifest_obj.layer_height_hints if manifest_obj else None
     if body_regions and not is_3mf:
         labels = [
             str(r.get("label") or (r.get("selector") or {}).get("name") or "region")
@@ -628,35 +640,63 @@ def slice_model(
             )
         )
 
+    bed_xy, _ = geometry.parse_bed_geometry(m_raw)
+    need_stage_3mf = (
+        is_3mf
+        and (
+            bool(body_regions)
+            or bool(features)
+            or include_bodies is not None
+            or exclude_bodies is not None
+            or eff_copies > 1
+        )
+    )
+    need_stl_as_3mf = is_stl and (eff_copies > 1 or bool(features))
+
     with tempfile.TemporaryDirectory(prefix="vibe-printing-3mf-") as tmp_dir_str:
         tmp_dir = Path(tmp_dir_str)
+        stl_base_3mf: Path | None = None
+        if need_stl_as_3mf:
+            stl_cx = center_x if center_x is not None else (BED_SIZE / 2 if center_y is not None else None)
+            stl_cy = center_y if center_y is not None else (BED_SIZE / 2 if center_x is not None else None)
+            stl_base_3mf = threemf.stl_to_3mf(
+                model,
+                tmp_dir / f"{model.stem}-base.3mf",
+                center_x=stl_cx,
+                center_y=stl_cy,
+            )
+
         analysis_model = model
-        filtered_only_prep: threemf.Prepared3MF | None = None
-        if is_3mf and (include_bodies is not None or exclude_bodies is not None):
+        if is_3mf and (include_bodies is not None or exclude_bodies is not None or eff_copies > 1):
             if effective_advisory_mode != "off":
-                filtered_only_prep = threemf.prepare_3mf_for_slicing(
+                analysis_prep = threemf.prepare_3mf_for_slicing(
                     model,
-                    tmp_dir / f"filtered-{model.name}",
+                    tmp_dir / f"analysis-{model.name}",
                     include_bodies=include_bodies,
                     exclude_bodies=exclude_bodies,
+                    copies=eff_copies,
+                    bed_size_mm=bed_xy,
                 )
-                analysis_model = filtered_only_prep.output_path
-            elif body_regions:
-                # Validate filters early before preset/job setup; single final write runs once p is resolved.
+                analysis_model = analysis_prep.output_path
+            else:
+                # Validate filters/copies early before preset/job setup; single final write runs once p is resolved.
                 threemf.prepare_3mf_for_slicing(
                     model,
                     model,
                     include_bodies=include_bodies,
                     exclude_bodies=exclude_bodies,
+                    copies=eff_copies,
+                    bed_size_mm=bed_xy,
                     dry_run=True,
                 )
-            else:
-                filtered_only_prep = threemf.prepare_3mf_for_slicing(
-                    model,
-                    tmp_dir / model.name,
-                    include_bodies=include_bodies,
-                    exclude_bodies=exclude_bodies,
-                )
+        elif stl_base_3mf is not None and eff_copies > 1 and effective_advisory_mode != "off":
+            stl_analysis_prep = threemf.prepare_3mf_for_slicing(
+                stl_base_3mf,
+                tmp_dir / f"analysis-{model.stem}.3mf",
+                copies=eff_copies,
+                bed_size_mm=bed_xy,
+            )
+            analysis_model = stl_analysis_prep.output_path
 
         # Pre-slice geometry + material inspection (pure Python, <200ms)
         preflight_advisories: list[advisor.Advisory] = []
@@ -675,6 +715,13 @@ def slice_model(
                     plate_type=plate_type,
                     locked_keys=locked_keys,
                 )
+                ef_advs = advisor.evaluate_intent_advisories(
+                    manifest_obj,
+                    process_cfg=p_chk,
+                    locked_keys=locked_keys,
+                )
+                if ef_advs:
+                    preflight_advisories.extend(ef_advs)
                 if effective_advisory_mode == "auto":
                     auto_ov, applied_advisories = advisor.collect_auto_overrides(
                         preflight_advisories,
@@ -703,8 +750,6 @@ def slice_model(
                         notes.append(f"[Advisory:{adv.severity}] {adv.title} — {adv.reason}")
         if conflict_advs:
             preflight_advisories.extend(conflict_advs)
-        if preflight_advisories:
-            preflight_advisories.sort(key=lambda a: (advisor.SEVERITY_ORDER.get(a.severity, 9), a.id))
 
         m = presets.resolve(settings, "machine", machine, engine=chosen_engine, flatten_for_cli=True)
         p = presets.resolve(settings, "process", process, engine=chosen_engine, flatten_for_cli=True)
@@ -713,35 +758,70 @@ def slice_model(
         changed = apply_overrides(combined_overrides, m, p, f)
 
         model_in = model
+        model_in_is_3mf = is_3mf
         preserve_intent_bytes = manifest_obj.raw_intent_bytes if manifest_obj else None
         preserve_step_bytes: bytes | None = None
+        unapplied_feature_constraints: list[dict[str, Any]] = []
+        stl_placed_via_3mf = False
         if is_3mf:
             with zipfile.ZipFile(model) as mz:
                 if THREEMF_SOURCE_STEP_PATH in mz.namelist():
                     preserve_step_bytes = mz.read(THREEMF_SOURCE_STEP_PATH)
                 if preserve_intent_bytes is None and THREEMF_INTENT_PATH in mz.namelist():
                     preserve_intent_bytes = mz.read(THREEMF_INTENT_PATH)
-            if body_regions:
+            if need_stage_3mf:
                 prep = threemf.prepare_3mf_for_slicing(
                     model,
                     tmp_dir / model.name,
                     reinforced_regions=body_regions,
+                    features=features,
                     include_bodies=include_bodies,
                     exclude_bodies=exclude_bodies,
+                    copies=eff_copies,
                     global_process=p,
+                    machine_cfg=m,
+                    design_layer_height_mm=design_lh,
+                    layer_height_hints=lh_hints,
+                    bed_size_mm=bed_xy,
                     caller_overridden_keys=caller_overridden_keys,
                     override_intent=override_intent,
                 )
                 model_in = prep.output_path
                 notes.extend(prep.notes)
-            elif filtered_only_prep is not None:
-                if filtered_only_prep.modified:
-                    clean_dst = tmp_dir / model.name
-                    if filtered_only_prep.output_path != clean_dst:
-                        filtered_only_prep.output_path.replace(clean_dst)
-                    model_in = clean_dst
-                notes.extend(filtered_only_prep.notes)
+                unapplied_feature_constraints = prep.unapplied_constraints
+        elif stl_base_3mf is not None:
+            prep = threemf.prepare_3mf_for_slicing(
+                stl_base_3mf,
+                tmp_dir / f"{model.stem}.3mf",
+                features=features,
+                copies=eff_copies,
+                global_process=p,
+                machine_cfg=m,
+                design_layer_height_mm=design_lh,
+                layer_height_hints=lh_hints,
+                bed_size_mm=bed_xy,
+                caller_overridden_keys=caller_overridden_keys,
+                override_intent=override_intent,
+            )
+            notes.extend(prep.notes)
+            unapplied_feature_constraints = prep.unapplied_constraints
+            if prep.modified:
+                model_in = prep.output_path
+                model_in_is_3mf = True
+                if center_x is not None or center_y is not None:
+                    stl_placed_via_3mf = True
+                    arrange = False
 
+        if unapplied_feature_constraints:
+            feat_advs = advisor.evaluate_intent_advisories(
+                None,
+                unapplied_constraints=unapplied_feature_constraints,
+            )
+            preflight_advisories.extend(feat_advs)
+        if preflight_advisories:
+            preflight_advisories.sort(key=lambda a: (advisor.SEVERITY_ORDER.get(a.severity, 9), a.id))
+
+        if model_in_is_3mf:
             slots = _filament_slots_used(model_in)
             if len(slots) > 1:
                 raise ValueError(
@@ -750,13 +830,16 @@ def slice_model(
         else:
             slots = set()
 
+        settings.output_dir.mkdir(parents=True, exist_ok=True)
         stamp = time.strftime("%Y%m%d-%H%M%S")
-        job_dir = settings.output_dir / stamp
         n = 1
-        while job_dir.exists():
-            n += 1
-            job_dir = settings.output_dir / f"{stamp}-{n}"
-        job_dir.mkdir(parents=True)
+        while True:
+            job_dir = settings.output_dir / (stamp if n == 1 else f"{stamp}-{n}")
+            try:
+                job_dir.mkdir(parents=False, exist_ok=False)
+                break
+            except FileExistsError:
+                n += 1
 
         mp = presets.write_json("machine", m, job_dir / "presets")
         pp = presets.write_json("process", p, job_dir / "presets")
@@ -768,7 +851,7 @@ def slice_model(
             args += ["--datadir", str(settings.orca_datadir)]
         args += ["--debug", "1", "--slice", "0", "--curr-bed-type", plate_type]
 
-        if is_3mf and slots and slots != {1}:
+        if model_in_is_3mf and slots and slots != {1}:
             slot1_in = job_dir / f"{model.stem}-slot1.3mf"
             _remap_to_slot1(model_in, slot1_in)
             model_in = slot1_in
@@ -776,8 +859,8 @@ def slice_model(
                 f"Objects were on filament slot {slots.pop()}; moved to slot 1 so the {filament!r} preset applies."
             )
 
-        if center_x is not None or center_y is not None:
-            if is_3mf or model.suffix.lower() != ".stl":
+        if (center_x is not None or center_y is not None) and not stl_placed_via_3mf:
+            if model_in_is_3mf or model.suffix.lower() != ".stl":
                 raise ValueError("center_x/center_y placement is only supported for STL models")
             model_in = job_dir / f"{model.stem}-placed.stl"
             _place_stl(
@@ -877,6 +960,7 @@ def slice_model(
         filament_grams=round(grams, 2),
         bbox_mm=_print_footprint(gcode),
         arranged=arrange,
+        copies=eff_copies,
         overrides={k: v for k, v in changed.items() if v},
         post_processors=post_reports,
         notes=notes,
@@ -900,6 +984,7 @@ def compare_slices(
     advisory_mode: str = "suggest",
     include_bodies: list[str] | None = None,
     exclude_bodies: list[str] | None = None,
+    copies: int | None = None,
 ) -> list[dict[str, Any]]:
     """Slice a model across multiple algorithm/setting variants and return comparable summaries."""
     results = []
@@ -921,6 +1006,7 @@ def compare_slices(
             advisory_mode=var.get("advisory_mode", advisory_mode),
             include_bodies=var.get("include_bodies", include_bodies),
             exclude_bodies=var.get("exclude_bodies", exclude_bodies),
+            copies=var.get("copies", copies),
         )
         results.append({"variant": label, **res.to_dict()})
     return results

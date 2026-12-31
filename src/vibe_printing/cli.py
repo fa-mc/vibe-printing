@@ -67,6 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     p_analyze.add_argument("--override-intent", action="store_true", help="Allow algorithms/overrides to replace designer ManufacturingIntent / *.print.json settings")
     p_analyze.add_argument("--include-body", action="append", help="Include only named body from a multi-body .3mf (repeatable)")
     p_analyze.add_argument("--exclude-body", action="append", help="Exclude named body from a multi-body .3mf (repeatable)")
+    p_analyze.add_argument("--copies", type=int, default=None, help="Number of copies to arrange on the build plate (>= 1)")
     p_analyze.add_argument("--engine", choices=("orca", "bambu"), default=None)
 
     p_slice = sub.add_parser("slice", help="Slice a model or *.print.json manifest headlessly")
@@ -81,6 +82,7 @@ def main(argv: list[str] | None = None) -> int:
     p_slice.add_argument("--allow-excluded-material", action="store_true", help="Allow slicing with a material excluded by ManufacturingIntent")
     p_slice.add_argument("--include-body", action="append", help="Include only named body from a multi-body .3mf (repeatable)")
     p_slice.add_argument("--exclude-body", action="append", help="Exclude named body from a multi-body .3mf (repeatable)")
+    p_slice.add_argument("--copies", type=int, default=None, help="Number of copies to slice on the build plate (>= 1)")
     p_slice.add_argument("--advisory", choices=("suggest", "auto", "off"), default="suggest", help="Geometry advisory mode")
     p_slice.add_argument("--engine", choices=("orca", "bambu"), default=None)
     p_slice.add_argument("--bambu-connect", action="store_true", help="Hand output to Bambu Connect")
@@ -98,6 +100,7 @@ def main(argv: list[str] | None = None) -> int:
     p_open.add_argument("--allow-excluded-material", action="store_true", help="Allow preparing with a material excluded by ManufacturingIntent")
     p_open.add_argument("--include-body", action="append", help="Include only named body from a multi-body .3mf (repeatable)")
     p_open.add_argument("--exclude-body", action="append", help="Exclude named body from a multi-body .3mf (repeatable)")
+    p_open.add_argument("--copies", type=int, default=None, help="Number of copies to prepare on the build plate (>= 1)")
     p_open.add_argument("--no-slice", action="store_true", help="Open raw file without pre-slicing presets")
     p_open.add_argument("--isolated-datadir", action="store_true", help="Pass --datadir for OrcaSlicer GUI")
 
@@ -277,6 +280,7 @@ def main(argv: list[str] | None = None) -> int:
             override_intent=args.override_intent,
             include_bodies=args.include_body or None,
             exclude_bodies=args.exclude_body or None,
+            copies=args.copies,
         )
         print(json.dumps(rep.to_dict(), indent=2))
     elif args.cmd == "slice":
@@ -300,6 +304,7 @@ def main(argv: list[str] | None = None) -> int:
             advisory_mode=args.advisory,
             include_bodies=args.include_body or None,
             exclude_bodies=args.exclude_body or None,
+            copies=args.copies,
         )
         out = res.to_dict()
         if args.bambu_connect:
@@ -327,6 +332,7 @@ def main(argv: list[str] | None = None) -> int:
             override_intent=args.override_intent,
             include_bodies=args.include_body or None,
             exclude_bodies=args.exclude_body or None,
+            copies=args.copies,
         )
         print(json.dumps(res.to_dict(), indent=2))
     elif args.cmd == "status":

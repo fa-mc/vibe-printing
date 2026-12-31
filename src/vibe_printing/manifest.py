@@ -64,13 +64,19 @@ class ResolvedManifest:
     filament: str | None = None
     plate_type: str | None = None
     arrange: bool | None = None
+    copies: int | None = None
     overrides: dict[str, Any] = field(default_factory=dict)
     native_algorithms: list[dict[str, Any]] = field(default_factory=list)
     post_processors: list[dict[str, Any]] = field(default_factory=list)
     excluded_materials: list[dict[str, str]] = field(default_factory=list)
     recommended_materials: list[dict[str, str]] = field(default_factory=list)
     tolerance_profile_name: str | None = None
+    tolerances_baked_in: bool = False
+    elephant_foot_relief_modeled: bool | None = None
+    design_layer_height_mm: float | None = None
+    layer_height_hints: dict[str, float] = field(default_factory=dict)
     reinforced_regions: list[dict[str, Any]] = field(default_factory=list)
+    features: list[dict[str, Any]] = field(default_factory=list)
     raw_intent_bytes: bytes | None = None
     notes: list[str] = field(default_factory=list)
 
@@ -176,9 +182,32 @@ def resolve_manufacturing_intent(
         notes.append(
             f"ManufacturingIntent tolerances ({profile_name or 'baked_in'}) policy={policy}: locked xy_hole_compensation=0, xy_contour_compensation=0."
         )
-    if tol.get("elephant_foot_relief_modeled"):
+    ef_relief: bool | None = None
+    raw_ef = tol.get("elephant_foot_relief_modeled")
+    if isinstance(raw_ef, bool):
+        ef_relief = raw_ef
+    elif raw_ef is not None:
+        notes.append(
+            f"Warning: tolerances.elephant_foot_relief_modeled must be a boolean, got {raw_ef!r}; ignored."
+        )
+    if ef_relief is True:
         overrides["elefant_foot_compensation"] = 0
         notes.append("Elephant-foot relief modeled in CAD: set elefant_foot_compensation=0.")
+    elif ef_relief is False:
+        notes.append(
+            "Elephant-foot relief not modeled in CAD (elephant_foot_relief_modeled=false): "
+            "slicer elefant_foot_compensation applies (recommended 0.15-0.20 mm when unset/zero)."
+        )
+
+    design_assumptions = tol.get("design_assumptions") or {}
+    design_lh: float | None = None
+    if design_assumptions.get("layer_height_mm") is not None and not isinstance(design_assumptions.get("layer_height_mm"), bool):
+        try:
+            v = float(design_assumptions["layer_height_mm"])
+            if math.isfinite(v) and v > 0.0:
+                design_lh = v
+        except (TypeError, ValueError):
+            pass
 
     material = data.get("material") or {}
     excluded_materials = [
@@ -230,8 +259,17 @@ def resolve_manufacturing_intent(
 
     hints = data.get("slicing_hints") or {}
     lh = hints.get("layer_height_mm") or {}
-    if lh.get("target") is not None:
-        overrides["layer_height"] = float(lh["target"])
+    layer_height_hints: dict[str, float] = {}
+    for k in ("min", "target", "max"):
+        if lh.get(k) is not None and not isinstance(lh.get(k), bool):
+            try:
+                v = float(lh[k])
+                if math.isfinite(v) and v > 0.0:
+                    layer_height_hints[k] = v
+            except (TypeError, ValueError):
+                pass
+    if "target" in layer_height_hints:
+        overrides["layer_height"] = layer_height_hints["target"]
     wg = hints.get("wall_generator")
     if wg in ("arachne", "classic"):
         overrides["wall_generator"] = wg
@@ -285,6 +323,12 @@ def resolve_manufacturing_intent(
         elif sup_type == "normal":
             overrides["support_type"] = "normal(auto)"
 
+    cooling_note = hints.get("cooling_note")
+    if isinstance(cooling_note, str) and cooling_note.strip():
+        notes.append(f"Cooling note: {cooling_note.strip()}")
+
+    raw_features = [dict(f) for f in (data.get("features") or []) if isinstance(f, dict)]
+
     for step in data.get("post_processing") or []:
         z_str = f" at Z={step['z_mm']} mm" if step.get("z_mm") is not None else ""
         notes.append(f"Post-process [{step.get('kind')}{z_str}]: {step.get('description')}")
@@ -306,6 +350,13 @@ def resolve_manufacturing_intent(
             native_algorithms.append(item)
     overrides.update(ext.get("overrides") or {})
 
+    raw_copies = ext.get("copies")
+    ext_copies: int | None = None
+    if raw_copies is not None:
+        if isinstance(raw_copies, bool) or not isinstance(raw_copies, int) or raw_copies < 1:
+            raise ValueError(f"extensions.x-vibe-printing.copies must be a positive integer >= 1, got {raw_copies!r}.")
+        ext_copies = raw_copies
+
     raw_bytes = json.dumps(data, indent=2, allow_nan=False).encode("utf-8") + b"\n"
     return ResolvedManifest(
         manifest_path=source_path,
@@ -316,13 +367,19 @@ def resolve_manufacturing_intent(
         filament=ext.get("filament"),
         plate_type=ext.get("plate_type"),
         arrange=bool(ext["arrange"]) if "arrange" in ext and ext["arrange"] is not None else None,
+        copies=ext_copies,
         overrides=overrides,
         native_algorithms=native_algorithms,
         post_processors=post_processors,
         excluded_materials=excluded_materials,
         recommended_materials=recommended_materials,
         tolerance_profile_name=profile_name,
+        tolerances_baked_in=baked_in,
+        elephant_foot_relief_modeled=ef_relief,
+        design_layer_height_mm=design_lh,
+        layer_height_hints=layer_height_hints,
         reinforced_regions=raw_regions,
+        features=raw_features,
         raw_intent_bytes=raw_bytes,
         notes=notes,
     )
@@ -375,6 +432,13 @@ def resolve_print_json(data: dict[str, Any], manifest_path: Path, model_override
         else:
             native_algorithms.append(item)
 
+    layout_copies: int | None = None
+    raw_layout_copies = layout.get("copies")
+    if raw_layout_copies is not None:
+        if isinstance(raw_layout_copies, bool) or not isinstance(raw_layout_copies, int) or raw_layout_copies < 1:
+            raise ValueError(f"layout.copies must be a positive integer >= 1, got {raw_layout_copies!r}.")
+        layout_copies = raw_layout_copies
+
     return ResolvedManifest(
         manifest_path=manifest_path,
         model_path=model_path,
@@ -384,10 +448,12 @@ def resolve_print_json(data: dict[str, Any], manifest_path: Path, model_override
         filament=material.get("filament"),
         plate_type=target.get("plate_type"),
         arrange=bool(layout["arrange"]) if "arrange" in layout and layout["arrange"] is not None else None,
+        copies=layout_copies,
         overrides=overrides,
         native_algorithms=native_algorithms,
         post_processors=post_processors,
         tolerance_profile_name=cad_tol.get("profile"),
+        tolerances_baked_in=bool(cad_tol),
         notes=notes,
     )
 
