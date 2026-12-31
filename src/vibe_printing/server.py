@@ -118,11 +118,14 @@ def analyze_model(
     algorithms: list[str | dict[str, Any]] | None = None,
     engine: str | None = None,
     override_intent: bool = False,
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> dict[str, Any]:
     """Inspect a model's geometry + material/presets before slicing (<200ms) and return objective metrics + slicing advisories.
 
     When vibe-cading metadata (ManufacturingIntent / *.print.json) is present, designer settings are preserved by default
     (override_intent=False). Pass override_intent=True only when the user explicitly asks to override the designer.
+    include_bodies / exclude_bodies: optional body name filters for multi-body .3mf plates.
     """
     return advisor.analyze_model(
         _settings(),
@@ -136,6 +139,8 @@ def analyze_model(
         algorithms=algorithms,
         engine=engine,
         override_intent=override_intent,
+        include_bodies=include_bodies,
+        exclude_bodies=exclude_bodies,
     ).to_dict()
 
 
@@ -173,6 +178,8 @@ def _build_slice_args(
     allow_excluded_material: bool = False,
     override_intent: bool = False,
     advisory_mode: str = "suggest",
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> dict[str, Any]:
     return slicer.slice_model(
         _settings(),
@@ -191,6 +198,8 @@ def _build_slice_args(
         allow_excluded_material=allow_excluded_material,
         override_intent=override_intent,
         advisory_mode=advisory_mode,
+        include_bodies=include_bodies,
+        exclude_bodies=exclude_bodies,
     ).to_dict()
 
 
@@ -255,8 +264,13 @@ def open_in_slicer(
     allow_excluded_material: bool = False,
     override_intent: bool = False,
     advisory_mode: str = "suggest",
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Launch desktop OrcaSlicer (primary) or Bambu Studio GUI with a sliced project or pre-loaded model."""
+    """Launch desktop OrcaSlicer (primary) or Bambu Studio GUI with a sliced project or pre-loaded model.
+
+    include_bodies / exclude_bodies: optional body name filters applied when pre-slicing a multi-body .3mf (prepare=True).
+    """
     return gui.open_in_slicer(
         _settings(),
         file_path=file_path,
@@ -275,6 +289,8 @@ def open_in_slicer(
         allow_excluded_material=allow_excluded_material,
         override_intent=override_intent,
         advisory_mode=advisory_mode,
+        include_bodies=include_bodies,
+        exclude_bodies=exclude_bodies,
     ).to_dict()
 
 
@@ -295,6 +311,8 @@ def slice_model(
     allow_excluded_material: bool = False,
     override_intent: bool = False,
     advisory_mode: str = "suggest",
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> dict[str, Any]:
     """Headlessly slice an STL/3MF (or vibe-cading ManufacturingIntent / *.print.json) with OrcaSlicer.
 
@@ -303,6 +321,7 @@ def slice_model(
     separately gated by allow_excluded_material).
     advisory_mode: 'suggest' (default: return geometry/material advisories without mutating settings) |
     'auto' (auto-apply safe parameter advisories, equivalent to algorithms=['geometry_auto']) | 'off'.
+    include_bodies / exclude_bodies: optional body name filters for multi-body .3mf plates.
     """
     return _build_slice_args(
         model_path=model_path,
@@ -320,6 +339,8 @@ def slice_model(
         allow_excluded_material=allow_excluded_material,
         override_intent=override_intent,
         advisory_mode=advisory_mode,
+        include_bodies=include_bodies,
+        exclude_bodies=exclude_bodies,
     )
 
 
@@ -364,6 +385,8 @@ def app_analyze_model(
     overrides: dict[str, Any] | None = None,
     algorithms: list[str | dict[str, Any]] | None = None,
     override_intent: bool = False,
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run fast geometry + material preflight analysis for the Slicer UI."""
     return advisor.analyze_model(
@@ -377,6 +400,8 @@ def app_analyze_model(
         overrides=overrides,
         algorithms=algorithms,
         override_intent=override_intent,
+        include_bodies=include_bodies,
+        exclude_bodies=exclude_bodies,
     ).to_dict()
 
 
@@ -395,6 +420,8 @@ def app_run_slice(
     allow_excluded_material: bool = False,
     override_intent: bool = False,
     advisory_mode: str = "suggest",
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> dict[str, Any]:
     """Run headless OrcaSlicer / Bambu slice directly from the Slicer UI."""
     return _build_slice_args(
@@ -411,6 +438,8 @@ def app_run_slice(
         allow_excluded_material=allow_excluded_material,
         override_intent=override_intent,
         advisory_mode=advisory_mode,
+        include_bodies=include_bodies,
+        exclude_bodies=exclude_bodies,
     )
 
 
@@ -524,8 +553,13 @@ def compare_slices(
     plate_type: str | None = None,
     engine: str | None = None,
     override_intent: bool = False,
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> list[dict[str, Any]]:
-    """Slice a model across multiple algorithm/setting variants side-by-side to compare time and filament."""
+    """Slice a model across multiple algorithm/setting variants side-by-side to compare time and filament.
+
+    include_bodies / exclude_bodies: optional body name filters for multi-body .3mf plates (also overrideable per variant).
+    """
     return slicer.compare_slices(
         _settings(),
         model_path=model_path,
@@ -536,6 +570,8 @@ def compare_slices(
         plate_type=plate_type,
         engine=engine,
         override_intent=override_intent,
+        include_bodies=include_bodies,
+        exclude_bodies=exclude_bodies,
     )
 
 

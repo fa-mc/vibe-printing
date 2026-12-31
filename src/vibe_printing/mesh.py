@@ -11,6 +11,50 @@ from pathlib import Path
 from typing import Any
 
 _STL_ASCII_RE = re.compile(r"vertex\s+([-+0-9eE.]+)\s+([-+0-9eE.]+)\s+([-+0-9eE.]+)")
+MODEL_SETTINGS_PATH = "Metadata/model_settings.config"
+
+
+def parse_model_settings_metadata(
+    ms_bytes: bytes | None,
+) -> tuple[dict[str, str], dict[tuple[str, str], str], dict[tuple[str, str], str]]:
+    """Extract object names, part names, and part subtypes from Metadata/model_settings.config.
+
+    Returns (object_names, part_names, part_subtypes) where keys are object_id or (object_id, part_id).
+    """
+    obj_names: dict[str, str] = {}
+    part_names: dict[tuple[str, str], str] = {}
+    part_subtypes: dict[tuple[str, str], str] = {}
+    if not ms_bytes:
+        return obj_names, part_names, part_subtypes
+    try:
+        ms_root = ET.fromstring(ms_bytes)
+    except ET.ParseError:
+        return obj_names, part_names, part_subtypes
+    for obj_el in ms_root.findall("./object"):
+        oid = str(obj_el.attrib.get("id", "")).strip()
+        if not oid:
+            continue
+        for meta in obj_el.findall("./metadata"):
+            if meta.attrib.get("key") == "name" and meta.attrib.get("value"):
+                obj_names[oid] = str(meta.attrib["value"]).strip()
+                break
+        for part_el in obj_el.findall("./part"):
+            pid = str(part_el.attrib.get("id", "")).strip()
+            if not pid:
+                continue
+            subtype = str(part_el.attrib.get("subtype", "")).strip()
+            if subtype:
+                part_subtypes[(oid, pid)] = subtype
+            for meta in part_el.findall("./metadata"):
+                if meta.attrib.get("key") == "name" and meta.attrib.get("value"):
+                    part_names[(oid, pid)] = str(meta.attrib["value"]).strip()
+                    break
+    return obj_names, part_names, part_subtypes
+
+
+def is_printable_part_subtype(subtype: str | None) -> bool:
+    """Return True if a model_settings.config part subtype is a printable solid part."""
+    return not subtype or subtype == "normal_part"
 
 DEFAULT_BODY_PALETTE = (
     "#4f86f7",
@@ -264,6 +308,9 @@ def load_3mf_bodies(path: Path) -> list[MeshBody]:
         if root_model not in entries:
             return []
 
+        ms_bytes = zf.read(MODEL_SETTINGS_PATH) if MODEL_SETTINGS_PATH in entries else None
+        ms_obj_names, ms_part_names, ms_part_subtypes = parse_model_settings_metadata(ms_bytes)
+
         docs: dict[str, tuple[dict[str, Any], list[Any]]] = {}
         _, root_objs, build_items = _parse_3mf_model_doc(zf.read(root_model))
         docs[root_model] = (root_objs, build_items)
@@ -276,34 +323,38 @@ def load_3mf_bodies(path: Path) -> list[MeshBody]:
                 docs[doc_path] = (objs, bis)
             return docs[doc_path][0].get(oid)
 
-        def emit_instance(
+        def collect_leaves(
             doc_path: str,
             oid: str,
             xform: tuple[float, ...] | None,
-            build_idx: int,
-            *,
-            parent_name: str | None = None,
-            is_component: bool = False,
+            visited: set[tuple[str, str]],
+            out: list[tuple[dict[str, Any], tuple[float, ...] | None]],
         ) -> None:
+            key = (doc_path, oid)
+            if key in visited:
+                return
+            visited.add(key)
             obj = get_obj(doc_path, oid)
             if obj is None:
                 return
             if obj["components"]:
                 for child_id, ext_path, child_xform in obj["components"]:
                     next_doc = ext_path or doc_path
-                    emit_instance(
-                        next_doc,
-                        child_id,
-                        _compose_matrix(child_xform, xform),
-                        build_idx,
-                        parent_name=obj["name"],
-                        is_component=True,
-                    )
+                    collect_leaves(next_doc, child_id, _compose_matrix(child_xform, xform), set(visited), out)
                 return
+            if obj["verts"] and obj["tris"]:
+                out.append((obj, xform))
+
+        def append_mesh_body(
+            obj: dict[str, Any],
+            xform: tuple[float, ...] | None,
+            build_idx: int,
+            body_name: str,
+            *,
+            is_component: bool,
+        ) -> None:
             verts = obj["verts"]
             tris = obj["tris"]
-            if not verts or not tris:
-                return
             # Pre-transform unique vertices once per instance (much faster than 3x per triangle)
             if xform:
                 t_verts = [_apply_matrix_3mf(vx, vy, vz, xform) for vx, vy, vz in verts]
@@ -317,7 +368,6 @@ def load_3mf_bodies(path: Path) -> list[MeshBody]:
                 flat.extend((va[0], va[1], va[2], vb[0], vb[1], vb[2], vc[0], vc[1], vc[2]))
             idx = len(bodies)
             col = obj["color"] or DEFAULT_BODY_PALETTE[idx % len(DEFAULT_BODY_PALETTE)]
-            body_name = obj["name"] if obj["name"] != f"body_{oid}" else (parent_name or obj["name"])
             bodies.append(
                 MeshBody(
                     name=body_name,
@@ -330,8 +380,41 @@ def load_3mf_bodies(path: Path) -> list[MeshBody]:
                 )
             )
 
-        for build_idx, (oid, item_xform) in enumerate(build_items):
-            emit_instance(root_model, oid, item_xform, build_idx)
+        for build_idx, (top_oid, item_xform) in enumerate(build_items):
+            top_obj = get_obj(root_model, top_oid)
+            if top_obj is None:
+                continue
+            raw_top_name = "" if top_obj["name"] == f"body_{top_oid}" else top_obj["name"]
+            top_name = ms_obj_names.get(top_oid) or raw_top_name or f"body_{top_oid}"
+            if top_obj["components"]:
+                leaves: list[tuple[dict[str, Any], tuple[float, ...] | None]] = []
+                for child_id, ext_path, child_xform in top_obj["components"]:
+                    next_doc = ext_path or root_model
+                    collect_leaves(
+                        next_doc,
+                        child_id,
+                        _compose_matrix(child_xform, item_xform),
+                        {(root_model, top_oid)},
+                        leaves,
+                    )
+                printable_leaves = [
+                    (leaf_obj, leaf_xform)
+                    for leaf_obj, leaf_xform in leaves
+                    if is_printable_part_subtype(ms_part_subtypes.get((top_oid, leaf_obj["id"])))
+                ]
+                single_leaf = len(printable_leaves) == 1
+                for leaf_obj, leaf_xform in printable_leaves:
+                    leaf_oid = leaf_obj["id"]
+                    raw_leaf_name = "" if leaf_obj["name"] == f"body_{leaf_oid}" else leaf_obj["name"]
+                    body_name = (
+                        ms_part_names.get((top_oid, leaf_oid))
+                        or raw_leaf_name
+                        or (top_name if single_leaf else "")
+                        or f"body_{leaf_oid}"
+                    )
+                    append_mesh_body(leaf_obj, leaf_xform, build_idx, body_name, is_component=True)
+            elif top_obj["verts"] and top_obj["tris"]:
+                append_mesh_body(top_obj, item_xform, build_idx, top_name, is_component=False)
 
     return bodies
 

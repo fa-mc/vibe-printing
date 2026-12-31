@@ -19,7 +19,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full system architect
   * **Programmatic G-code packaging:** Wrap raw or FullControl G-code into a Bambu-ready `.gcode.3mf` via `package_gcode`.
 * **Adaptive print monitoring:** Tiered MQTT telemetry + LAN camera + local CV pre-filtering + ephemeral vision inspection with safe auto-pause guardrails.
 * **Vision Auto-Flow & Pressure Advance calibration (P1S / X1 / A1):** Generates compact rigid-assembly `.gcode.3mf` calibration plates with 4 corner L-fiducials, YOLO/Fine Flow Ratio chips (exact per-chip relative-E scaling), and 90° Pressure Advance chevrons (per-chevron Bambu `M900 K... L1000 M10` injection), captures via P1S LAN port-6000 camera, phone photo, HTTP/MJPEG snapshot, or USB macro cam (`camera.py`), perspective-rectifies & scores tiles with a diagnostic contact sheet (`analyze_calibration_capture`), and safely updates presets + per-nozzle spool provenance + `ledger/calibrations.jsonl` upon confirmation (`apply_calibration_result`). See [`docs/PHASE2_AUTO_CALIBRATION.md`](docs/PHASE2_AUTO_CALIBRATION.md).
-* **`vibe-cading` & `vibe-cading-platform` contract (`*.print.json` & `ManufacturingIntent` v1.0):** Models carry manufacturing intent and CAD-applied tolerance metadata (`schemas/print_intent.schema.json`) so the slicer automatically avoids double-compensating XY clearances and elephant-foot relief.
+* **`vibe-cading` & `vibe-cading-platform` contract (`*.print.json` & `ManufacturingIntent` v1.0):** Models carry manufacturing intent and CAD-applied tolerance metadata (`schemas/print_intent.schema.json`) so the slicer automatically avoids double-compensating XY clearances and elephant-foot relief, applies per-body `structural.reinforced_regions` via temporary `Metadata/model_settings.config` modifiers (including `<components>` assemblies), and supports `include_bodies` / `exclude_bodies` filtering on multi-body `.3mf` plates.
 * **Built-in Slicer UI & Desktop Slicer Handoff:** Opens an interactive MCP App (`open_slicer_ui`) in Antigravity with a 3D plate & G-code layer viewer (including Bricklayers staggered walls and non-planar Z toolpaths), preset/algorithm controls, `open_in_slicer` desktop handoff to **OrcaSlicer GUI** (for seam/support painting) or **Bambu Studio**, and **Bambu Connect** / **LAN** printer delivery (`start_print` requires `user_confirmed=True`).
 
 ## Personal Data & Opt-In GitHub Gist Sync
@@ -53,6 +53,9 @@ vibe-printing analyze model.stl --filament "My PETG - Tuned" --process "0.20mm S
 
 # Slice headlessly with geometry_auto + Scarf Seam + Z Anti-Aliasing + Bricklayers
 vibe-printing slice model.stl --filament "My PETG - Tuned" --algo geometry_auto --algo scarf_seam --algo z_anti_aliasing --algo bricklayers --bambu-connect
+
+# Slice a multi-body .3mf kit while excluding a specific body (per-body reinforced_regions apply automatically)
+vibe-printing slice kit.3mf --filament "My PETG - Tuned" --exclude-body shaft_coupler_d3175
 
 # Track filament spools, sync with AMS, and check pre-print sufficiency
 vibe-printing spools add --name "PolyLite PETG - Blue #1" --brand Polymaker --material PETG --color Blue --preset "My PETG - Tuned" --initial-weight 1000 --empty-weight 140 --ams-slot 1

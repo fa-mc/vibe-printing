@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import tempfile
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import geometry, presets
+from . import geometry, presets, threemf
 from .config import Settings
 from .manifest import (
     ResolvedManifest,
@@ -939,12 +940,14 @@ class MergedSettingsPlan:
     conflict_advisories: list[Advisory]
     conflict_notes: list[str]
     preserved_from_intent: list[str] = field(default_factory=list)
+    caller_overridden_keys: set[str] = field(default_factory=set)
 
 
 def _spiral_incompatible_reasons(
     cfg: dict[str, Any],
     spec_names: set[str],
     has_spiral_breaking_posts: bool,
+    reinforced_regions: list[dict[str, Any]] | None = None,
 ) -> list[str]:
     """Return concrete reasons why *cfg* / *spec_names* cannot coexist with spiral_mode=1."""
     from .algorithms.native import _SPIRAL_INCOMPATIBLE_ALGOS
@@ -969,6 +972,19 @@ def _spiral_incompatible_reasons(
     iron = _read_str(cfg, "ironing_type", "").lower()
     if iron and iron not in {"no ironing", "none", "0"}:
         reasons.append(f"ironing_type={iron!r}")
+    if reinforced_regions:
+        reinf_labels: list[str] = []
+        for reg in reinforced_regions:
+            if not isinstance(reg, dict):
+                continue
+            ov = threemf.resolve_region_overrides(reg)
+            wl_r = _read_float(ov, "wall_loops")
+            inf_r = _read_float(ov, "sparse_infill_density")
+            top_r = _read_float(ov, "top_shell_layers")
+            if (wl_r is not None and wl_r > 1.0) or (inf_r is not None and inf_r > 0.0) or (top_r is not None and top_r > 0.0):
+                reinf_labels.append(str(reg.get("label") or (reg.get("selector") or {}).get("name") or "region"))
+        if reinf_labels:
+            reasons.append(f"reinforced_regions ({', '.join(reinf_labels)})")
     return reasons
 
 
@@ -1081,7 +1097,9 @@ def merge_intent_and_caller_settings(
         manifest_effective,
         manifest_spec_names,
         manifest_spiral_breaking_posts,
+        reinforced_regions=manifest_obj.reinforced_regions if manifest_obj else None,
     )
+    caller_overridden_keys: set[str] = set()
 
     # Track post-processors and adaptive specs by name to prevent double execution
     merged_posts: list[dict[str, Any]] = [dict(p) for p in manifest_posts]
@@ -1134,6 +1152,8 @@ def merge_intent_and_caller_settings(
                 continue
 
         applied_caller_specs.append(spec)
+        if override_intent:
+            caller_overridden_keys.update(spec_ov.keys())
         combined.update(spec_ov)
         for k in spec_ov:
             if k in manifest_effective and _same_val(manifest_effective[k], spec_ov[k]):
@@ -1181,6 +1201,8 @@ def merge_intent_and_caller_settings(
                 )
                 continue
         combined[k] = v
+        if override_intent:
+            caller_overridden_keys.add(k)
         if k in manifest_effective and _same_val(manifest_effective[k], v):
             locked_keys[k] = "manifest"
         else:
@@ -1300,6 +1322,7 @@ def merge_intent_and_caller_settings(
         conflict_advisories=conflict_advs,
         conflict_notes=conflict_notes,
         preserved_from_intent=preserved_list,
+        caller_overridden_keys=caller_overridden_keys,
     )
 
 
@@ -1316,6 +1339,8 @@ def analyze_model(
     algorithms: list[str | dict[str, Any]] | None = None,
     engine: str | None = None,
     override_intent: bool = False,
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> PreflightReport:
     """Inspect a model's geometry + resolved presets/material and return a PreflightReport (<200ms)."""
 
@@ -1349,6 +1374,7 @@ def analyze_model(
 
     if manifest_obj:
         model = manifest_obj.model_path
+        notes.extend(manifest_obj.notes)
     else:
         if explicit_model is None:
             raise ValueError("Provide either model_path or manifest_path.")
@@ -1356,6 +1382,9 @@ def analyze_model(
 
     if not model.is_file():
         raise FileNotFoundError(f"Model not found: {model}")
+    is_3mf = model.suffix.lower() == ".3mf"
+    if (include_bodies is not None or exclude_bodies is not None) and not is_3mf:
+        raise ValueError("include_bodies and exclude_bodies are only supported for .3mf models.")
 
     plan = merge_intent_and_caller_settings(
         manifest_obj=manifest_obj,
@@ -1393,8 +1422,54 @@ def analyze_model(
         _apply_preview_overrides(plan.combined_overrides, m_cfg, p_cfg, f_cfg)
     notes.extend(plan.conflict_notes)
 
+    caller_overridden_keys = set(plan.caller_overridden_keys)
+
+    body_regions = [
+        r
+        for r in (manifest_obj.reinforced_regions if manifest_obj else [])
+        if isinstance(r, dict)
+        and isinstance(r.get("selector"), dict)
+        and str((r.get("selector") or {}).get("type", "")).strip() == "body"
+    ]
+    if body_regions and not is_3mf:
+        labels = [
+            str(r.get("label") or (r.get("selector") or {}).get("name") or "region")
+            for r in body_regions
+        ]
+        notes.append(
+            f"Intent declares body reinforced_regions ({', '.join(labels)}), which require a .3mf model; "
+            f"slicing {model.suffix or 'model'} globally."
+        )
+
     brim_width = _read_float(p_cfg, "brim_width", 5.0) or 5.0
-    geom = geometry.analyze_model_geometry(model, machine_cfg=m_cfg, brim_width_mm=brim_width)
+    if is_3mf and (include_bodies is not None or exclude_bodies is not None):
+        with tempfile.TemporaryDirectory(prefix="vibe-printing-analyze-") as tmp_dir_str:
+            prep = threemf.prepare_3mf_for_slicing(
+                model,
+                Path(tmp_dir_str) / model.name,
+                reinforced_regions=body_regions,
+                include_bodies=include_bodies,
+                exclude_bodies=exclude_bodies,
+                global_process=p_cfg,
+                caller_overridden_keys=caller_overridden_keys,
+                override_intent=override_intent,
+            )
+            notes.extend(prep.notes)
+            geom = geometry.analyze_model_geometry(prep.output_path, machine_cfg=m_cfg, brim_width_mm=brim_width)
+            geom.model_path = str(model)
+    else:
+        if is_3mf and body_regions:
+            prep = threemf.prepare_3mf_for_slicing(
+                model,
+                model,
+                reinforced_regions=body_regions,
+                global_process=p_cfg,
+                caller_overridden_keys=caller_overridden_keys,
+                override_intent=override_intent,
+                dry_run=True,
+            )
+            notes.extend(prep.notes)
+        geom = geometry.analyze_model_geometry(model, machine_cfg=m_cfg, brim_width_mm=brim_width)
     advisories = evaluate_advisories(
         geom,
         machine_cfg=m_cfg,

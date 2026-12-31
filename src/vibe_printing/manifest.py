@@ -70,6 +70,7 @@ class ResolvedManifest:
     excluded_materials: list[dict[str, str]] = field(default_factory=list)
     recommended_materials: list[dict[str, str]] = field(default_factory=list)
     tolerance_profile_name: str | None = None
+    reinforced_regions: list[dict[str, Any]] = field(default_factory=list)
     raw_intent_bytes: bytes | None = None
     notes: list[str] = field(default_factory=list)
 
@@ -213,9 +214,19 @@ def resolve_manufacturing_intent(
         if pat in _INFILL_MAP:
             overrides["sparse_infill_pattern"] = _INFILL_MAP[pat]
             break
-    if structural.get("reinforced_regions"):
-        labels = [str(r.get("label", "region")) for r in structural["reinforced_regions"]]
-        notes.append(f"Intent declares reinforced_regions ({', '.join(labels)}); CLI slices globally unless modifier 3MF is generated.")
+    raw_regions = [dict(r) for r in (structural.get("reinforced_regions") or []) if isinstance(r, dict)]
+    if raw_regions:
+        non_body_labels = [
+            str(r.get("label", "region"))
+            for r in raw_regions
+            if not isinstance(r.get("selector"), dict)
+            or str((r.get("selector") or {}).get("type", "")).strip() != "body"
+        ]
+        if non_body_labels:
+            notes.append(
+                f"Intent declares non-body reinforced_regions ({', '.join(non_body_labels)}); "
+                "geometric region modifiers are not supported in headless CLI and will slice globally."
+            )
 
     hints = data.get("slicing_hints") or {}
     lh = hints.get("layer_height_mm") or {}
@@ -311,6 +322,7 @@ def resolve_manufacturing_intent(
         excluded_materials=excluded_materials,
         recommended_materials=recommended_materials,
         tolerance_profile_name=profile_name,
+        reinforced_regions=raw_regions,
         raw_intent_bytes=raw_bytes,
         notes=notes,
     )

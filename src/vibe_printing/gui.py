@@ -112,6 +112,8 @@ def open_in_slicer(
     allow_excluded_material: bool = False,
     override_intent: bool = False,
     advisory_mode: str = "suggest",
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
     dry_run: bool = False,
 ) -> GuiLaunchResult:
     """Open a sliced .gcode.3mf or CAD model in OrcaSlicer GUI (primary) or Bambu Studio.
@@ -127,6 +129,11 @@ def open_in_slicer(
 
     if file_path:
         target = _resolve_existing_file(settings, file_path)
+        if include_bodies is not None or exclude_bodies is not None:
+            notes.append(
+                "include_bodies/exclude_bodies are ignored when opening file_path directly without pre-slicing; "
+                "pass model_path with filament (or manifest) and prepare=True to filter bodies."
+            )
     elif model_path or manifest_path:
         has_explicit_slice = bool(filament) or bool(manifest_path) or bool(overrides) or bool(algorithms) or process is not None or machine is not None
         if prepare and (bool(filament) or bool(manifest_path)):
@@ -145,6 +152,8 @@ def open_in_slicer(
                 allow_excluded_material=allow_excluded_material,
                 override_intent=override_intent,
                 advisory_mode=advisory_mode,
+                include_bodies=include_bodies,
+                exclude_bodies=exclude_bodies,
             )
             target = Path(res.sliced_file).resolve()
             prepared_from = res.model
@@ -159,6 +168,11 @@ def open_in_slicer(
                 notes.append("No filament specified for pre-slice; opened raw geometry directly.")
             else:
                 notes.append("Opened raw geometry without preset pre-slice.")
+            if include_bodies is not None or exclude_bodies is not None:
+                notes.append(
+                    "include_bodies/exclude_bodies require pre-slicing (provide filament or manifest with prepare=True); "
+                    "opened unfiltered raw geometry."
+                )
             target = _resolve_existing_file(settings, model_path)
     else:
         raise ValueError("Provide file_path (e.g. .gcode.3mf / .3mf / .stl) or model_path / manifest_path.")

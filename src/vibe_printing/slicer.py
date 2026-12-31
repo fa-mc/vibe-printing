@@ -16,7 +16,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from . import advisor, geometry, presets
+from . import advisor, geometry, presets, threemf
 from .algorithms import apply_bricklayers, apply_nonplanar_infill
 from .config import Settings
 from .manifest import (
@@ -210,11 +210,44 @@ def _filament_slots_used(model: Path) -> set[int]:
         names = set(z.namelist())
         if "Metadata/model_settings.config" not in names:
             return set()
-        cfg = z.read("Metadata/model_settings.config").decode("utf-8", "ignore")
+        cfg_bytes = z.read("Metadata/model_settings.config")
         painted = any(n.startswith("3D/") and n.endswith(".model") and b"paint_color" in z.read(n) for n in names)
     if painted:
         raise ValueError("This 3MF has multi-colour painting; slice_model only handles single-filament jobs.")
-    return {int(m.group(2)) for m in _EXTRUDER_RE.finditer(cfg)}
+
+    def _pos_extruder(el: ET.Element) -> int | None:
+        for meta in el.findall("./metadata"):
+            if meta.attrib.get("key") == "extruder":
+                try:
+                    val = int(str(meta.attrib.get("value", "")).strip())
+                    if val > 0:
+                        return val
+                except ValueError:
+                    pass
+        return None
+
+    try:
+        root = ET.fromstring(cfg_bytes)
+        slots: set[int] = set()
+        for obj_el in root.findall("./object"):
+            obj_ext = _pos_extruder(obj_el)
+            printable_parts = [
+                p for p in obj_el.findall("./part")
+                if not str(p.attrib.get("subtype", "")).strip()
+                or str(p.attrib.get("subtype", "")).strip() == "normal_part"
+            ]
+            if printable_parts:
+                for p in printable_parts:
+                    p_ext = _pos_extruder(p)
+                    eff = p_ext if p_ext is not None else obj_ext
+                    if eff is not None:
+                        slots.add(eff)
+            elif obj_ext is not None:
+                slots.add(obj_ext)
+        return slots
+    except ET.ParseError:
+        cfg = cfg_bytes.decode("utf-8", "ignore")
+        return {int(m.group(2)) for m in _EXTRUDER_RE.finditer(cfg)}
 
 
 def _remap_to_slot1(src: Path, dst: Path) -> None:
@@ -472,6 +505,8 @@ def slice_model(
     allow_excluded_material: bool = False,
     override_intent: bool = False,
     advisory_mode: str = "suggest",
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> SliceResult:
     if advisory_mode not in ("suggest", "auto", "off"):
         raise ValueError(f"advisory_mode must be 'suggest', 'auto', or 'off', got {advisory_mode!r}")
@@ -533,6 +568,9 @@ def slice_model(
 
     if not model.is_file():
         raise FileNotFoundError(f"Model not found: {model}")
+    is_3mf = model.suffix.lower() == ".3mf"
+    if (include_bodies is not None or exclude_bodies is not None) and not is_3mf:
+        raise ValueError("include_bodies and exclude_bodies are only supported for .3mf models.")
     if not filament:
         raise ValueError("filament is required (either directly or in the manifest).")
     if plate_type not in PLATE_TYPES:
@@ -547,6 +585,25 @@ def slice_model(
     adaptive_specs = list(merge_plan.adaptive_specs)
     conflict_advs = list(merge_plan.conflict_advisories)
     notes.extend(merge_plan.conflict_notes)
+
+    caller_overridden_keys = set(merge_plan.caller_overridden_keys)
+
+    body_regions = [
+        r
+        for r in (manifest_obj.reinforced_regions if manifest_obj else [])
+        if isinstance(r, dict)
+        and isinstance(r.get("selector"), dict)
+        and str((r.get("selector") or {}).get("type", "")).strip() == "body"
+    ]
+    if body_regions and not is_3mf:
+        labels = [
+            str(r.get("label") or (r.get("selector") or {}).get("name") or "region")
+            for r in body_regions
+        ]
+        notes.append(
+            f"Intent declares body reinforced_regions ({', '.join(labels)}), which require a .3mf model; "
+            f"slicing {model.suffix or 'model'} globally."
+        )
 
     effective_advisory_mode = advisory_mode
     auto_min_severity = "suggestion"
@@ -571,132 +628,186 @@ def slice_model(
             )
         )
 
-    # Pre-slice geometry + material inspection (pure Python, <200ms)
-    preflight_advisories: list[advisor.Advisory] = []
-    applied_advisories: list[str] = []
-    if effective_advisory_mode != "off" and model.suffix.lower() in (".stl", ".3mf"):
-        m_chk, p_chk, f_chk = dict(m_raw), dict(p_raw), dict(f_raw)
-        apply_overrides(combined_overrides, m_chk, p_chk, f_chk)
-        brim_w = advisor._read_float(p_chk, "brim_width", 5.0) or 5.0
-        try:
-            geom = geometry.analyze_model_geometry(model, machine_cfg=m_chk, brim_width_mm=brim_w)
-            preflight_advisories = advisor.evaluate_advisories(
-                geom,
-                machine_cfg=m_chk,
-                process_cfg=p_chk,
-                filament_cfg=f_chk,
-                plate_type=plate_type,
-                locked_keys=locked_keys,
-            )
-            if effective_advisory_mode == "auto":
-                auto_ov, applied_advisories = advisor.collect_auto_overrides(
-                    preflight_advisories,
-                    min_severity=auto_min_severity,
+    with tempfile.TemporaryDirectory(prefix="vibe-printing-3mf-") as tmp_dir_str:
+        tmp_dir = Path(tmp_dir_str)
+        analysis_model = model
+        filtered_only_prep: threemf.Prepared3MF | None = None
+        if is_3mf and (include_bodies is not None or exclude_bodies is not None):
+            if effective_advisory_mode != "off":
+                filtered_only_prep = threemf.prepare_3mf_for_slicing(
+                    model,
+                    tmp_dir / f"filtered-{model.name}",
+                    include_bodies=include_bodies,
+                    exclude_bodies=exclude_bodies,
                 )
-                added = {k: v for k, v in auto_ov.items() if k not in combined_overrides}
-                if added:
-                    combined_overrides.update(added)
-                    notes.append(f"geometry_auto applied {applied_advisories}: {added}")
-            applied_set = set(applied_advisories)
-            for adv in preflight_advisories:
-                if adv.severity == "critical" or (adv.severity == "warning" and adv.id not in applied_set):
-                    notes.append(f"[Advisory:{adv.severity}] {adv.title} — {adv.reason}")
-        except Exception as exc:  # noqa: BLE001
-            notes.append(f"Preflight geometry analysis skipped: {exc}")
-    if effective_advisory_mode != "off":
-        inv_advs = advisor.evaluate_inventory_advisories(
-            settings,
-            filament_name=filament,
-            material_family=advisor.normalize_material_family(f_raw.get("filament_type")),
-        )
-        if inv_advs:
-            preflight_advisories.extend(inv_advs)
-            for adv in inv_advs:
-                if adv.severity in ("critical", "warning"):
-                    notes.append(f"[Advisory:{adv.severity}] {adv.title} — {adv.reason}")
-    if conflict_advs:
-        preflight_advisories.extend(conflict_advs)
-    if preflight_advisories:
-        preflight_advisories.sort(key=lambda a: (advisor.SEVERITY_ORDER.get(a.severity, 9), a.id))
+                analysis_model = filtered_only_prep.output_path
+            elif body_regions:
+                # Validate filters early before preset/job setup; single final write runs once p is resolved.
+                threemf.prepare_3mf_for_slicing(
+                    model,
+                    model,
+                    include_bodies=include_bodies,
+                    exclude_bodies=exclude_bodies,
+                    dry_run=True,
+                )
+            else:
+                filtered_only_prep = threemf.prepare_3mf_for_slicing(
+                    model,
+                    tmp_dir / model.name,
+                    include_bodies=include_bodies,
+                    exclude_bodies=exclude_bodies,
+                )
 
-    m = presets.resolve(settings, "machine", machine, engine=chosen_engine, flatten_for_cli=True)
-    p = presets.resolve(settings, "process", process, engine=chosen_engine, flatten_for_cli=True)
-    f = presets.resolve(settings, "filament", filament, engine=chosen_engine, flatten_for_cli=True)
-    presets.ensure_cli_compatibility(m, p, [f])
-    changed = apply_overrides(combined_overrides, m, p, f)
-
-    stamp = time.strftime("%Y%m%d-%H%M%S")
-    job_dir = settings.output_dir / stamp
-    n = 1
-    while job_dir.exists():
-        n += 1
-        job_dir = settings.output_dir / f"{stamp}-{n}"
-    job_dir.mkdir(parents=True)
-
-    mp = presets.write_json("machine", m, job_dir / "presets")
-    pp = presets.write_json("process", p, job_dir / "presets")
-    fp = presets.write_json("filament", f, job_dir / "presets")
-
-    settings.orca_datadir.mkdir(parents=True, exist_ok=True)
-    args = [str(exe)]
-    if chosen_engine == "orca":
-        args += ["--datadir", str(settings.orca_datadir)]
-    args += ["--debug", "1", "--slice", "0", "--curr-bed-type", plate_type]
-
-    model_in = model
-    is_3mf = model.suffix.lower() == ".3mf"
-    preserve_intent_bytes = manifest_obj.raw_intent_bytes if manifest_obj else None
-    preserve_step_bytes: bytes | None = None
-    if is_3mf:
-        with zipfile.ZipFile(model) as mz:
-            if THREEMF_SOURCE_STEP_PATH in mz.namelist():
-                preserve_step_bytes = mz.read(THREEMF_SOURCE_STEP_PATH)
-            if preserve_intent_bytes is None and THREEMF_INTENT_PATH in mz.namelist():
-                preserve_intent_bytes = mz.read(THREEMF_INTENT_PATH)
-        slots = _filament_slots_used(model)
-        if len(slots) > 1:
-            raise ValueError(
-                f"Objects in this 3MF use filament slots {sorted(slots)}; slice_model only handles single-filament jobs."
+        # Pre-slice geometry + material inspection (pure Python, <200ms)
+        preflight_advisories: list[advisor.Advisory] = []
+        applied_advisories: list[str] = []
+        if effective_advisory_mode != "off" and model.suffix.lower() in (".stl", ".3mf"):
+            m_chk, p_chk, f_chk = dict(m_raw), dict(p_raw), dict(f_raw)
+            apply_overrides(combined_overrides, m_chk, p_chk, f_chk)
+            brim_w = advisor._read_float(p_chk, "brim_width", 5.0) or 5.0
+            try:
+                geom = geometry.analyze_model_geometry(analysis_model, machine_cfg=m_chk, brim_width_mm=brim_w)
+                preflight_advisories = advisor.evaluate_advisories(
+                    geom,
+                    machine_cfg=m_chk,
+                    process_cfg=p_chk,
+                    filament_cfg=f_chk,
+                    plate_type=plate_type,
+                    locked_keys=locked_keys,
+                )
+                if effective_advisory_mode == "auto":
+                    auto_ov, applied_advisories = advisor.collect_auto_overrides(
+                        preflight_advisories,
+                        min_severity=auto_min_severity,
+                    )
+                    added = {k: v for k, v in auto_ov.items() if k not in combined_overrides}
+                    if added:
+                        combined_overrides.update(added)
+                        notes.append(f"geometry_auto applied {applied_advisories}: {added}")
+                applied_set = set(applied_advisories)
+                for adv in preflight_advisories:
+                    if adv.severity == "critical" or (adv.severity == "warning" and adv.id not in applied_set):
+                        notes.append(f"[Advisory:{adv.severity}] {adv.title} — {adv.reason}")
+            except Exception as exc:  # noqa: BLE001
+                notes.append(f"Preflight geometry analysis skipped: {exc}")
+        if effective_advisory_mode != "off":
+            inv_advs = advisor.evaluate_inventory_advisories(
+                settings,
+                filament_name=filament,
+                material_family=advisor.normalize_material_family(f_raw.get("filament_type")),
             )
-        if slots and slots != {1}:
-            model_in = job_dir / f"{model.stem}-slot1.3mf"
-            _remap_to_slot1(model, model_in)
+            if inv_advs:
+                preflight_advisories.extend(inv_advs)
+                for adv in inv_advs:
+                    if adv.severity in ("critical", "warning"):
+                        notes.append(f"[Advisory:{adv.severity}] {adv.title} — {adv.reason}")
+        if conflict_advs:
+            preflight_advisories.extend(conflict_advs)
+        if preflight_advisories:
+            preflight_advisories.sort(key=lambda a: (advisor.SEVERITY_ORDER.get(a.severity, 9), a.id))
+
+        m = presets.resolve(settings, "machine", machine, engine=chosen_engine, flatten_for_cli=True)
+        p = presets.resolve(settings, "process", process, engine=chosen_engine, flatten_for_cli=True)
+        f = presets.resolve(settings, "filament", filament, engine=chosen_engine, flatten_for_cli=True)
+        presets.ensure_cli_compatibility(m, p, [f])
+        changed = apply_overrides(combined_overrides, m, p, f)
+
+        model_in = model
+        preserve_intent_bytes = manifest_obj.raw_intent_bytes if manifest_obj else None
+        preserve_step_bytes: bytes | None = None
+        if is_3mf:
+            with zipfile.ZipFile(model) as mz:
+                if THREEMF_SOURCE_STEP_PATH in mz.namelist():
+                    preserve_step_bytes = mz.read(THREEMF_SOURCE_STEP_PATH)
+                if preserve_intent_bytes is None and THREEMF_INTENT_PATH in mz.namelist():
+                    preserve_intent_bytes = mz.read(THREEMF_INTENT_PATH)
+            if body_regions:
+                prep = threemf.prepare_3mf_for_slicing(
+                    model,
+                    tmp_dir / model.name,
+                    reinforced_regions=body_regions,
+                    include_bodies=include_bodies,
+                    exclude_bodies=exclude_bodies,
+                    global_process=p,
+                    caller_overridden_keys=caller_overridden_keys,
+                    override_intent=override_intent,
+                )
+                model_in = prep.output_path
+                notes.extend(prep.notes)
+            elif filtered_only_prep is not None:
+                if filtered_only_prep.modified:
+                    clean_dst = tmp_dir / model.name
+                    if filtered_only_prep.output_path != clean_dst:
+                        filtered_only_prep.output_path.replace(clean_dst)
+                    model_in = clean_dst
+                notes.extend(filtered_only_prep.notes)
+
+            slots = _filament_slots_used(model_in)
+            if len(slots) > 1:
+                raise ValueError(
+                    f"Objects in this 3MF use filament slots {sorted(slots)}; slice_model only handles single-filament jobs."
+                )
+        else:
+            slots = set()
+
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        job_dir = settings.output_dir / stamp
+        n = 1
+        while job_dir.exists():
+            n += 1
+            job_dir = settings.output_dir / f"{stamp}-{n}"
+        job_dir.mkdir(parents=True)
+
+        mp = presets.write_json("machine", m, job_dir / "presets")
+        pp = presets.write_json("process", p, job_dir / "presets")
+        fp = presets.write_json("filament", f, job_dir / "presets")
+
+        settings.orca_datadir.mkdir(parents=True, exist_ok=True)
+        args = [str(exe)]
+        if chosen_engine == "orca":
+            args += ["--datadir", str(settings.orca_datadir)]
+        args += ["--debug", "1", "--slice", "0", "--curr-bed-type", plate_type]
+
+        if is_3mf and slots and slots != {1}:
+            slot1_in = job_dir / f"{model.stem}-slot1.3mf"
+            _remap_to_slot1(model_in, slot1_in)
+            model_in = slot1_in
             notes.append(
                 f"Objects were on filament slot {slots.pop()}; moved to slot 1 so the {filament!r} preset applies."
             )
 
-    if center_x is not None or center_y is not None:
-        if is_3mf or model.suffix.lower() != ".stl":
-            raise ValueError("center_x/center_y placement is only supported for STL models")
-        model_in = job_dir / f"{model.stem}-placed.stl"
-        _place_stl(
-            model,
-            model_in,
-            center_x if center_x is not None else BED_SIZE / 2,
-            center_y if center_y is not None else BED_SIZE / 2,
-        )
-        arrange = False
+        if center_x is not None or center_y is not None:
+            if is_3mf or model.suffix.lower() != ".stl":
+                raise ValueError("center_x/center_y placement is only supported for STL models")
+            model_in = job_dir / f"{model.stem}-placed.stl"
+            _place_stl(
+                model,
+                model_in,
+                center_x if center_x is not None else BED_SIZE / 2,
+                center_y if center_y is not None else BED_SIZE / 2,
+            )
+            arrange = False
 
-    args += ["--arrange", "1" if arrange else "0"]
-    out_name = f"{model.stem}.gcode.3mf"
-    args += [
-        "--load-settings", f"{mp};{pp}",
-        "--load-filaments", str(fp),
-        "--outputdir", str(job_dir),
-        "--export-3mf", out_name,
-        str(model_in),
-    ]
+        args += ["--arrange", "1" if arrange else "0"]
+        out_name = f"{model.stem}.gcode.3mf"
+        args += [
+            "--load-settings", f"{mp};{pp}",
+            "--load-filaments", str(fp),
+            "--outputdir", str(job_dir),
+            "--export-3mf", out_name,
+            str(model_in),
+        ]
 
-    proc = subprocess.run(args, capture_output=True, text=True, cwd=str(job_dir), timeout=900)
-    rc = proc.returncode - (1 << 32) if proc.returncode >= (1 << 31) else proc.returncode
-    result_json = job_dir / "result.json"
-    detail = ""
-    if result_json.is_file():
-        detail = json.loads(result_json.read_text(encoding="utf-8")).get("error_string", "")
-    out_file = job_dir / out_name
-    if rc != 0 or not out_file.is_file():
-        reason = CLI_ERRORS.get(rc, "unknown error")
-        raise RuntimeError(f"{chosen_engine} CLI failed with exit code {rc} ({reason}). {detail}".strip())
+        proc = subprocess.run(args, capture_output=True, text=True, cwd=str(job_dir), timeout=900)
+        rc = proc.returncode - (1 << 32) if proc.returncode >= (1 << 31) else proc.returncode
+        result_json = job_dir / "result.json"
+        detail = ""
+        if result_json.is_file():
+            detail = json.loads(result_json.read_text(encoding="utf-8")).get("error_string", "")
+        out_file = job_dir / out_name
+        if rc != 0 or not out_file.is_file():
+            reason = CLI_ERRORS.get(rc, "unknown error")
+            raise RuntimeError(f"{chosen_engine} CLI failed with exit code {rc} ({reason}). {detail}".strip())
 
     diffs = {
         kind: sorted(set(_changed_vs_system(settings, kind, raw, chosen_engine)) | set(changed[kind]))
@@ -787,6 +898,8 @@ def compare_slices(
     engine: str | None = None,
     override_intent: bool = False,
     advisory_mode: str = "suggest",
+    include_bodies: list[str] | None = None,
+    exclude_bodies: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """Slice a model across multiple algorithm/setting variants and return comparable summaries."""
     results = []
@@ -806,6 +919,8 @@ def compare_slices(
             allow_excluded_material=bool(var.get("allow_excluded_material", False)),
             override_intent=bool(var.get("override_intent", override_intent)),
             advisory_mode=var.get("advisory_mode", advisory_mode),
+            include_bodies=var.get("include_bodies", include_bodies),
+            exclude_bodies=var.get("exclude_bodies", exclude_bodies),
         )
         results.append({"variant": label, **res.to_dict()})
     return results
