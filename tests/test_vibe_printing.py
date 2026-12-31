@@ -530,3 +530,68 @@ def test_use_case_native_algorithm_bundles() -> None:
     assert "wall_loops" in changed["process"]
 
 
+def test_presets_resolve_merges_include_templates(tmp_path: Path) -> None:
+    """presets.resolve() must merge 'include' templates (e.g. P1S machine_start_gcode) before layer overrides."""
+    sys_machine = tmp_path / "sys" / "BBL" / "machine"
+    sys_machine.mkdir(parents=True)
+    user_machine = tmp_path / "profiles" / "machine"
+    user_machine.mkdir(parents=True)
+
+    (sys_machine / "base_machine.json").write_text(
+        json.dumps({
+            "type": "machine",
+            "name": "base_machine",
+            "instantiation": "false",
+            "machine_start_gcode": "M109 S205 ; fallback placeholder",
+        }),
+        encoding="utf-8",
+    )
+    (sys_machine / "p1s_start_tpl.json").write_text(
+        json.dumps({
+            "type": "machine",
+            "name": "p1s_start_tpl",
+            "instantiation": "false",
+            "machine_start_gcode": ";===== machine: P1S-0.4 =====\nM109 S[nozzle_temperature_initial_layer]",
+        }),
+        encoding="utf-8",
+    )
+    (sys_machine / "Bambu Lab P1S 0.4 nozzle.json").write_text(
+        json.dumps({
+            "type": "machine",
+            "name": "Bambu Lab P1S 0.4 nozzle",
+            "inherits": "base_machine",
+            "instantiation": "true",
+            "include": ["p1s_start_tpl"],
+        }),
+        encoding="utf-8",
+    )
+    (user_machine / "P1S User.json").write_text(
+        json.dumps({
+            "type": "machine",
+            "name": "P1S User",
+            "inherits": "Bambu Lab P1S 0.4 nozzle",
+            "from": "User",
+        }),
+        encoding="utf-8",
+    )
+
+    s = Settings(
+        workspace_root=tmp_path,
+        presets_dir=tmp_path / "profiles",
+        output_dir=tmp_path / "out",
+        orca_datadir=tmp_path / "orca_datadir",
+        orca_exe=None,
+        orca_profiles_dir=tmp_path / "sys",
+        bambu_exe=None,
+        bambu_system_dir=None,
+        bambu_resources_dir=None,
+        printer_ip=None,
+        printer_serial=None,
+        access_code=None,
+    )
+    resolved = presets.resolve(s, "machine", "P1S User")
+    assert "machine: P1S-0.4" in resolved["machine_start_gcode"]
+    assert "M109 S205" not in resolved["machine_start_gcode"]
+    assert "include" not in resolved
+
+

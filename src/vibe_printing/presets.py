@@ -18,7 +18,7 @@ _META_KEYS = {
     "compatible_prints_condition", "is_custom_defined", "base_id", "user_id", "updated_time",
     "renamed_from", "print_settings_id", "filament_settings_id", "printer_settings_id",
     "printer_model", "printer_variant", "default_print_profile", "default_filament_profile",
-    "description",
+    "description", "include",
 }
 
 _BAMBU_ONLY_KEYS = {
@@ -206,6 +206,7 @@ def resolve(
             except FileNotFoundError:
                 pass
         merged.update(layer)
+    merged.pop("include", None)
 
     merged["name"] = name
     merged["type"] = kind
